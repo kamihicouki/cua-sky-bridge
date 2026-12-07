@@ -20,15 +20,33 @@ struct CuaSkyBridgeCLI {
             return
         }
 
-        // 引数なしでアプリを起動した場合は、メニューバー常駐 + 初期設定・権限ガイドウィンドウを表示する
+        // 引数なしでアプリを起動した場合は、設定済み HTTP LaunchAgent が停止していれば非破壊で起動し UI を開く
         if args.isEmpty {
             let cuaBin = resolveDefaultCuaBin()
+            let discovered = LaunchAgentDiscovery.discoverHTTPBridgeAgent()
+            if let agent = discovered, !LaunchAgentDiscovery.isAgentRunning(label: agent.label) {
+                if agent.usesMenubar {
+                    if !MenuBarAppController.isLockHeldByAnotherProcess(),
+                       LaunchAgentDiscovery.bootstrapOrKickstart(agent: agent),
+                       MenuBarAppController.waitForAnotherInstanceReady(timeoutSeconds: 5.0)
+                    {
+                        MenuBarAppController.postOpenSetupNotification()
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+                        return
+                    }
+                } else {
+                    // ヘッドレス LaunchAgent の場合は既存 UI ロックに影響せず裏で起動して GUI を開く
+                    _ = LaunchAgentDiscovery.bootstrapOrKickstart(agent: agent)
+                }
+            }
+
             MainActor.assumeIsolated {
                 _ = MenuBarAppController.runIfLockAcquired(
                     cuaBin: cuaBin,
-                    httpHost: "127.0.0.1",
-                    httpPort: 8766,
-                    launchAgentLabel: nil,
+                    httpHost: discovered?.host ?? "127.0.0.1",
+                    httpPort: discovered?.port ?? 8766,
+                    launchAgentLabel: discovered?.label,
+                    launchAgentPlistPath: discovered?.plistPath,
                     httpServer: nil,
                     showWindowOnLaunch: true
                 )
@@ -42,15 +60,22 @@ struct CuaSkyBridgeCLI {
         switch cmd {
         case "gui":
             let cuaBin = parseOption("--cua-bin", in: rest) ?? resolveDefaultCuaBin()
-            let portStr = parseOption("--http-port", in: rest) ?? "8766"
-            let port = UInt16(portStr) ?? 8766
-            let launchLabel = parseOption("--launchagent-label", in: rest)
+            let explicitPort = parseOption("--http-port", in: rest).flatMap { UInt16($0) }
+            let explicitLabel = parseOption("--launchagent-label", in: rest)
+            let discovered = LaunchAgentDiscovery.discoverHTTPBridgeAgent(
+                matchingLabel: explicitLabel,
+                matchingPort: explicitPort
+            )
+            let host = discovered?.host ?? "127.0.0.1"
+            let port = explicitPort ?? discovered?.port ?? 8766
+            let launchLabel = explicitLabel ?? discovered?.label
             MainActor.assumeIsolated {
                 _ = MenuBarAppController.runIfLockAcquired(
                     cuaBin: cuaBin,
-                    httpHost: "127.0.0.1",
+                    httpHost: host,
                     httpPort: port,
                     launchAgentLabel: launchLabel,
+                    launchAgentPlistPath: discovered?.plistPath,
                     httpServer: nil,
                     showWindowOnLaunch: true
                 )

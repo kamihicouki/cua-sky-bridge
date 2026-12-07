@@ -9,6 +9,7 @@ import SwiftUI
 @MainActor
 final class OnboardingViewModel: ObservableObject {
     @Published var snapshot: BridgeStatusSnapshot
+    @Published var launchAgentRunning: Bool
     @Published var copiedMessage: String?
     @Published var actionMessage: String?
     @Published var isRestarting = false
@@ -18,6 +19,12 @@ final class OnboardingViewModel: ObservableObject {
     let httpPort: UInt16
     let inProcessHTTPServer: Bool
     let launchAgentLabel: String?
+    let launchAgentPlistPath: String?
+    let onStartLaunchAgent: (() -> Void)?
+
+    var hasConfiguredLaunchAgent: Bool {
+        (launchAgentLabel?.isEmpty == false) && (launchAgentPlistPath?.isEmpty == false)
+    }
 
     private var cachedCuaVersion: String?
     private var pollTask: Task<Void, Never>?
@@ -27,13 +34,18 @@ final class OnboardingViewModel: ObservableObject {
         httpHost: String = "127.0.0.1",
         httpPort: UInt16 = 8766,
         inProcessHTTPServer: Bool = false,
-        launchAgentLabel: String? = nil
+        launchAgentLabel: String? = nil,
+        launchAgentPlistPath: String? = nil,
+        onStartLaunchAgent: (() -> Void)? = nil
     ) {
         self.cuaBin = cuaBin
         self.httpHost = httpHost
         self.httpPort = httpPort
         self.inProcessHTTPServer = inProcessHTTPServer
         self.launchAgentLabel = launchAgentLabel
+        self.launchAgentPlistPath = launchAgentPlistPath
+        self.onStartLaunchAgent = onStartLaunchAgent
+        self.launchAgentRunning = inProcessHTTPServer
         self.snapshot = BridgeStatusSnapshot(
             bridgeVersion: BridgeMultiplexer.bridgeVersion,
             cuaBin: cuaBin,
@@ -79,7 +91,18 @@ final class OnboardingViewModel: ObservableObject {
         if latest.cuaVersion != "unknown" && latest.cuaVersion != "not installed" {
             cachedCuaVersion = latest.cuaVersion
         }
+        let running: Bool
+        if inProcessHTTPServer {
+            running = true
+        } else if let label = launchAgentLabel, !label.isEmpty {
+            running = await Task.detached(priority: .utility) {
+                LaunchAgentDiscovery.isAgentRunning(label: label)
+            }.value
+        } else {
+            running = false
+        }
         snapshot = latest
+        launchAgentRunning = running
     }
 
     func requestAccessibilityPermission() {
@@ -132,17 +155,55 @@ final class OnboardingViewModel: ObservableObject {
         showCopiedBanner("cua-driver インストールコマンドをコピーしました")
     }
 
+    func startLaunchAgent() {
+        onStartLaunchAgent?()
+    }
+
     func restartLaunchAgent() {
         guard let label = launchAgentLabel, !label.isEmpty else { return }
         isRestarting = true
         actionMessage = "ブリッジを再起動しています..."
         let uid = getuid()
-        Task.detached {
+        let reloadInUI = !inProcessHTTPServer
+        Task.detached { [weak self] in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
             proc.arguments = ["kickstart", "-k", "gui/\(uid)/\(label)"]
-            try? proc.run()
-            proc.waitUntilExit()
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            let didRun: Bool
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                didRun = (proc.terminationStatus == 0)
+            } catch {
+                didRun = false
+            }
+
+            if !didRun {
+                if reloadInUI {
+                    await self?.refresh(forceReloadVersion: false)
+                }
+                await MainActor.run { [weak self] in
+                    self?.isRestarting = false
+                    self?.actionMessage = "ブリッジの再起動に失敗しました（LaunchAgent が未登録または無効です）。"
+                }
+                return
+            }
+
+            if reloadInUI {
+                try? await Task.sleep(for: .milliseconds(400))
+                await self?.refresh(forceReloadVersion: false)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isRestarting = false
+                    if self.launchAgentRunning || self.snapshot.httpHealthy {
+                        self.actionMessage = "ブリッジを再起動しました。"
+                    } else {
+                        self.actionMessage = "再起動要求は完了しましたが、稼働状態を確認できませんでした。"
+                    }
+                }
+            }
         }
     }
 
@@ -223,17 +284,25 @@ struct OnboardingView: View {
     }
 
     private var overallBadge: some View {
-        let ready = model.snapshot.isFullyReady
+        let unhealthyBridge = (model.hasConfiguredLaunchAgent || model.launchAgentRunning) && !model.snapshot.httpHealthy
+        let ready = model.snapshot.isFullyReady && !unhealthyBridge
+        let badgeColor: Color = ready ? .green : .orange
+        let badgeText: String
+        if unhealthyBridge {
+            badgeText = model.launchAgentRunning ? "HTTPブリッジ応答なし" : "HTTPブリッジ停止中"
+        } else {
+            badgeText = ready ? "全機能利用可能" : "追加設定で全機能解放"
+        }
         return HStack(spacing: 6) {
             Circle()
-                .fill(ready ? Color.green : Color.orange)
+                .fill(badgeColor)
                 .frame(width: 9, height: 9)
-            Text(ready ? "全機能利用可能" : "追加設定で全機能解放")
+            Text(badgeText)
                 .font(.caption.weight(.semibold))
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background((ready ? Color.green : Color.orange).opacity(0.14), in: Capsule())
+        .background(badgeColor.opacity(0.14), in: Capsule())
     }
 
     private var stepCuaDriverCard: some View {
@@ -331,11 +400,27 @@ struct OnboardingView: View {
     }
 
     private var stepStatusAndQuickConfigCard: some View {
-        StepCard(
+        let bridgeStatusText: String
+        let bridgeIsOK: Bool
+        if model.snapshot.httpHealthy {
+            bridgeStatusText = "HTTPブリッジ稼働中 (:\(model.httpPort))"
+            bridgeIsOK = true
+        } else if model.launchAgentRunning {
+            bridgeStatusText = "HTTPブリッジ応答なし (:\(model.httpPort))"
+            bridgeIsOK = false
+        } else if model.hasConfiguredLaunchAgent {
+            bridgeStatusText = "HTTPブリッジ停止中 (:\(model.httpPort))"
+            bridgeIsOK = false
+        } else {
+            bridgeStatusText = "ローカル stdio 待機"
+            bridgeIsOK = model.snapshot.cuaExecutable
+        }
+
+        return StepCard(
             stepNumber: 4,
             title: "現在の画面・ブリッジ稼働状況と MCP 設定",
-            statusText: model.snapshot.httpHealthy ? "HTTPブリッジ稼働中 (:\(model.httpPort))" : "ローカル stdio 待機",
-            isOK: model.snapshot.httpHealthy || model.snapshot.cuaExecutable
+            statusText: bridgeStatusText,
+            isOK: bridgeIsOK
         ) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
@@ -375,7 +460,13 @@ struct OnboardingView: View {
                 }
                 .buttonStyle(.bordered)
 
-                if model.launchAgentLabel != nil {
+                if model.hasConfiguredLaunchAgent && !model.snapshot.httpHealthy && !model.launchAgentRunning {
+                    Button(model.isRestarting ? "起動中..." : "HTTPブリッジを起動") {
+                        model.startLaunchAgent()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.isRestarting)
+                } else if let label = model.launchAgentLabel, !label.isEmpty {
                     Button(model.isRestarting ? "再起動中..." : "ブリッジを再起動（権限反映）") {
                         model.restartLaunchAgent()
                     }

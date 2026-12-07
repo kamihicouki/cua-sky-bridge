@@ -149,8 +149,24 @@ public enum BridgeDiagnostics {
         }.value
     }
 
-    private static func probeHTTPHealth(host: String, port: UInt16) async -> Bool {
-        guard let url = URL(string: "http://\(host):\(port)/healthz") else {
+    /// ワイルドカード待受アドレス（`0.0.0.0` / `::`）をローカル接続検証用アドレスへ正規化する
+    public static func normalizedProbeHost(_ host: String) -> String {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "0.0.0.0" {
+            return "127.0.0.1"
+        }
+        if trimmed == "::" || trimmed == "[::]" {
+            return "[::1]"
+        }
+        if trimmed.contains(":") && !trimmed.hasPrefix("[") {
+            return "[\(trimmed)]"
+        }
+        return trimmed
+    }
+
+    public static func probeHTTPHealth(host: String, port: UInt16) async -> Bool {
+        let connectHost = normalizedProbeHost(host)
+        guard let url = URL(string: "http://\(connectHost):\(port)/healthz") else {
             return false
         }
         var req = URLRequest(url: url)

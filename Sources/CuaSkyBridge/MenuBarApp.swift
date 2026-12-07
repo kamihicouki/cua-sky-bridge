@@ -16,12 +16,15 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
     private let httpHost: String
     private let httpPort: UInt16
     private let launchAgentLabel: String?
+    private let launchAgentPlistPath: String?
     private let httpServer: HTTPBridgeServer?
     private let showWindowOnLaunch: Bool
 
     private var statusItem: NSStatusItem?
     private var setupWindow: NSWindow?
     private var viewModel: OnboardingViewModel?
+    private var lastObservedHTTPHealthy: Bool
+    private var lastObservedAgentRunning: Bool
     private var lockFD: Int32
     private var signalSources: [DispatchSourceSignal] = []
 
@@ -30,6 +33,7 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
         httpHost: String = "127.0.0.1",
         httpPort: UInt16 = 8766,
         launchAgentLabel: String? = nil,
+        launchAgentPlistPath: String? = nil,
         httpServer: HTTPBridgeServer? = nil,
         showWindowOnLaunch: Bool,
         lockFD: Int32
@@ -38,19 +42,36 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
         self.httpHost = httpHost
         self.httpPort = httpPort
         self.launchAgentLabel = launchAgentLabel
+        self.launchAgentPlistPath = launchAgentPlistPath
         self.httpServer = httpServer
         self.showWindowOnLaunch = showWindowOnLaunch
+        self.lastObservedHTTPHealthy = (httpServer != nil)
+        self.lastObservedAgentRunning = (httpServer != nil)
         self.lockFD = lockFD
         super.init()
     }
 
-    /// 単一 GUI/メニューバーインスタンス用ロックを非ブロッキングで1回だけ取得する
-    static func tryAcquireGUILock() -> Int32? {
+    /// キャッシュディレクトリパス
+    nonisolated private static func cacheDirectoryPath() -> URL {
         let dir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".cache/cua-sky-bridge", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let lockPath = dir.appendingPathComponent("menubar.lock").path
-        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR, 0o600)
+        return dir
+    }
+
+    /// ロックファイルパス
+    nonisolated private static func lockFilePath() -> String {
+        cacheDirectoryPath().appendingPathComponent("menubar.lock").path
+    }
+
+    /// 通知オブザーバー登録完了を通知するファイルパス
+    nonisolated private static func readyObserverFilePath() -> String {
+        cacheDirectoryPath().appendingPathComponent("menubar.ready").path
+    }
+
+    /// 単一 GUI/メニューバーインスタンス用ロックを非ブロッキングで1回だけ取得する
+    nonisolated static func tryAcquireGUILock() -> Int32? {
+        let fd = Darwin.open(lockFilePath(), O_CREAT | O_RDWR, 0o600)
         guard fd >= 0 else { return nil }
 
         var lock = Darwin.flock()
@@ -62,11 +83,53 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
             Darwin.close(fd)
             return nil
         }
+        try? FileManager.default.removeItem(atPath: readyObserverFilePath())
         return fd
     }
 
+    /// ロックを取得せずに現在の保持プロセス PID を返す（自身がロック未保持の状態で呼ぶこと）
+    nonisolated static func lockHolderPID() -> pid_t? {
+        let fd = Darwin.open(lockFilePath(), O_RDONLY)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        var lock = Darwin.flock()
+        lock.l_type = Int16(F_WRLCK)
+        lock.l_whence = Int16(SEEK_SET)
+        lock.l_start = 0
+        lock.l_len = 0
+        guard fcntl(fd, F_GETLK, &lock) == 0,
+              lock.l_type != Int16(F_UNLCK),
+              lock.l_pid > 0
+        else {
+            return nil
+        }
+        return lock.l_pid
+    }
+
+    /// ロックを取得せずに他プロセスが `menubar.lock` を保持しているか確認する（自身がロック未保持の状態で呼ぶこと）
+    nonisolated static func isLockHeldByAnotherProcess() -> Bool {
+        lockHolderPID() != nil
+    }
+
+    /// 別インスタンスが `menubar.lock` を掴み、かつ通知オブザーバー登録を完了するまで待機する
+    nonisolated static func waitForAnotherInstanceReady(timeoutSeconds: TimeInterval = 5.0) -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        let readyPath = readyObserverFilePath()
+        while Date() < deadline {
+            if let holderPID = lockHolderPID(),
+               let readyText = try? String(contentsOfFile: readyPath, encoding: .utf8),
+               readyText.trimmingCharacters(in: .whitespacesAndNewlines) == String(holderPID)
+            {
+                return true
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        return false
+    }
+
     /// 既存メニューバー常駐側へ設定ウィンドウ表示通知を送る
-    static func postOpenSetupNotification() {
+    nonisolated static func postOpenSetupNotification() {
         DistributedNotificationCenter.default().postNotificationName(
             .cuaSkyOpenSetup,
             object: nil,
@@ -85,6 +148,7 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
         httpHost: String = "127.0.0.1",
         httpPort: UInt16 = 8766,
         launchAgentLabel: String? = nil,
+        launchAgentPlistPath: String? = nil,
         httpServer: HTTPBridgeServer? = nil,
         showWindowOnLaunch: Bool
     ) -> Bool {
@@ -106,6 +170,7 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
             httpHost: httpHost,
             httpPort: httpPort,
             launchAgentLabel: launchAgentLabel,
+            launchAgentPlistPath: launchAgentPlistPath,
             httpServer: httpServer,
             showWindowOnLaunch: showWindowOnLaunch,
             lockFD: fd
@@ -129,9 +194,34 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
             name: .cuaSkyOpenSetup,
             object: nil
         )
+        try? "\(getpid())".write(toFile: Self.readyObserverFilePath(), atomically: true, encoding: .utf8)
 
         if showWindowOnLaunch {
             openSetupWindow()
+        }
+
+        if httpServer == nil {
+            let label = launchAgentLabel
+            Task { [weak self] in
+                guard let self else { return }
+                let snap = await BridgeDiagnostics.collect(
+                    cuaBin: cuaBin,
+                    httpHost: httpHost,
+                    httpPort: httpPort,
+                    inProcessHTTPHealthy: nil
+                )
+                let agentRunning: Bool
+                if let label, !label.isEmpty {
+                    agentRunning = await Task.detached(priority: .utility) {
+                        LaunchAgentDiscovery.isAgentRunning(label: label)
+                    }.value
+                } else {
+                    agentRunning = false
+                }
+                self.lastObservedHTTPHealthy = snap.httpHealthy
+                self.lastObservedAgentRunning = agentRunning
+                self.applySnapshotToStatusTooltip(snap)
+            }
         }
     }
 
@@ -141,6 +231,12 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        let readyPath = Self.readyObserverFilePath()
+        if let text = try? String(contentsOfFile: readyPath, encoding: .utf8),
+           text.trimmingCharacters(in: .whitespacesAndNewlines) == String(getpid())
+        {
+            try? FileManager.default.removeItem(atPath: readyPath)
+        }
         if lockFD >= 0 {
             Darwin.close(lockFD)
             lockFD = -1
@@ -171,14 +267,33 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
 
     func menuWillOpen(_ menu: NSMenu) {
         rebuildMenu(menu)
+        let label = launchAgentLabel
+        let inProcess = (httpServer != nil)
         Task { [weak self] in
             guard let self else { return }
             let snap = await BridgeDiagnostics.collect(
                 cuaBin: cuaBin,
                 httpHost: httpHost,
                 httpPort: httpPort,
-                inProcessHTTPHealthy: httpServer != nil ? true : nil
+                inProcessHTTPHealthy: inProcess ? true : nil
             )
+            let agentRunning: Bool
+            if inProcess {
+                agentRunning = true
+            } else if let label, !label.isEmpty {
+                agentRunning = await Task.detached(priority: .utility) {
+                    LaunchAgentDiscovery.isAgentRunning(label: label)
+                }.value
+            } else {
+                agentRunning = false
+            }
+            let changed = (self.lastObservedHTTPHealthy != snap.httpHealthy)
+                || (self.lastObservedAgentRunning != agentRunning)
+            self.lastObservedHTTPHealthy = snap.httpHealthy
+            self.lastObservedAgentRunning = agentRunning
+            if changed {
+                self.rebuildMenu(menu)
+            }
             self.applySnapshotToStatusTooltip(snap)
         }
     }
@@ -199,10 +314,21 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
         let displays = TopologyService.collectDisplays()
         let spaceID = SkyLightBridge.shared.activeSpaceID()
 
+        let effectiveHTTPHealthy = (httpServer != nil) || lastObservedHTTPHealthy
+        let effectiveAgentRunning = (httpServer != nil) || lastObservedAgentRunning
+        let hasStoppedLaunchAgent = (!effectiveHTTPHealthy && !effectiveAgentRunning && launchAgentPlistPath != nil)
+        let statusTitle: String
+        if effectiveHTTPHealthy {
+            statusTitle = "● HTTPブリッジ稼働中 (\(httpHost):\(httpPort))"
+        } else if effectiveAgentRunning, launchAgentLabel?.isEmpty == false {
+            statusTitle = "⚠️ HTTPブリッジ応答なし (\(httpHost):\(httpPort))"
+        } else if hasStoppedLaunchAgent {
+            statusTitle = "⚠️ HTTPブリッジ停止中 (\(httpHost):\(httpPort))"
+        } else {
+            statusTitle = "○ CuaSkyBridge（スタンドアロン表示）"
+        }
         let titleItem = NSMenuItem(
-            title: httpServer != nil
-                ? "● HTTPブリッジ稼働中 (\(httpHost):\(httpPort))"
-                : "○ CuaSkyBridge（スタンドアロン表示）",
+            title: statusTitle,
             action: nil,
             keyEquivalent: ""
         )
@@ -253,7 +379,15 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
         setupItem.target = self
         menu.addItem(setupItem)
 
-        if let label = launchAgentLabel, !label.isEmpty {
+        if hasStoppedLaunchAgent {
+            let startItem = NSMenuItem(
+                title: "HTTPブリッジを起動（常駐開始）",
+                action: #selector(startLaunchAgentFromMenu),
+                keyEquivalent: "s"
+            )
+            startItem.target = self
+            menu.addItem(startItem)
+        } else if let label = launchAgentLabel, !label.isEmpty {
             let restartItem = NSMenuItem(
                 title: "ブリッジを再起動（権限反映）",
                 action: #selector(restartLaunchAgent),
@@ -291,7 +425,11 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
                 httpHost: httpHost,
                 httpPort: httpPort,
                 inProcessHTTPServer: httpServer != nil,
-                launchAgentLabel: launchAgentLabel
+                launchAgentLabel: launchAgentLabel,
+                launchAgentPlistPath: launchAgentPlistPath,
+                onStartLaunchAgent: { [weak self] in
+                    self?.handoffToLaunchAgent()
+                }
             )
             let rootView = OnboardingView(model: vm)
             let hosting = NSHostingController(rootView: rootView)
@@ -321,6 +459,92 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
         _ = CGRequestScreenCaptureAccess()
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func startLaunchAgentFromMenu() {
+        handoffToLaunchAgent()
+    }
+
+    /// スタンドアロン GUI から LaunchAgent 常駐版を起動（`--menubar` 付きの場合は引き渡し）
+    func handoffToLaunchAgent() {
+        guard let label = launchAgentLabel, !label.isEmpty,
+              let plistPath = launchAgentPlistPath, !plistPath.isEmpty
+        else {
+            return
+        }
+        let parsed = LaunchAgentDiscovery.parsePlist(at: URL(fileURLWithPath: plistPath))
+        let agent = parsed ?? DiscoveredHTTPBridgeAgent(
+            label: label,
+            plistPath: plistPath,
+            host: httpHost,
+            port: httpPort,
+            usesMenubar: false
+        )
+
+        viewModel?.isRestarting = true
+        viewModel?.actionMessage = "HTTPブリッジを起動しています..."
+
+        if agent.usesMenubar {
+            // 先にロックを解放し、LaunchAgent 側が単一メニューバー権限を掴めるようにする
+            if lockFD >= 0 {
+                Darwin.close(lockFD)
+                lockFD = -1
+            }
+
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let launched = LaunchAgentDiscovery.bootstrapOrKickstart(agent: agent)
+                let ready = launched ? MenuBarAppController.waitForAnotherInstanceReady(timeoutSeconds: 5.0) : false
+                if launched && ready {
+                    MenuBarAppController.postOpenSetupNotification()
+                    await MainActor.run {
+                        NSApp.terminate(nil)
+                    }
+                    return
+                }
+
+                let reacquiredFD = MenuBarAppController.tryAcquireGUILock()
+                await MainActor.run {
+                    guard let self else {
+                        if let fd = reacquiredFD { Darwin.close(fd) }
+                        NSApp.terminate(nil)
+                        return
+                    }
+                    if let fd = reacquiredFD {
+                        self.lockFD = fd
+                        self.viewModel?.isRestarting = false
+                        self.viewModel?.actionMessage = "HTTPブリッジの起動に失敗しました（plist 設定を確認してください）。"
+                    } else {
+                        NSApp.terminate(nil)
+                    }
+                }
+            }
+        } else {
+            // ヘッドレス LaunchAgent は裏で起動し、GUI インスタンス自体は継続表示する
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let launched = LaunchAgentDiscovery.bootstrapOrKickstart(agent: agent)
+                var healthy = false
+                if launched {
+                    for _ in 0..<15 {
+                        if await BridgeDiagnostics.probeHTTPHealth(host: agent.host, port: agent.port) {
+                            healthy = true
+                            break
+                        }
+                        try? await Task.sleep(for: .milliseconds(200))
+                    }
+                }
+                await MainActor.run {
+                    guard let self else { return }
+                    self.lastObservedHTTPHealthy = healthy
+                    self.viewModel?.isRestarting = false
+                    if healthy {
+                        self.viewModel?.actionMessage = "HTTPブリッジを起動しました（\(agent.host):\(agent.port)）。"
+                        Task { await self.viewModel?.refresh(forceReloadVersion: false) }
+                    } else {
+                        self.viewModel?.actionMessage = "HTTPブリッジの起動に失敗しました（plist 設定を確認してください）。"
+                    }
+                }
+            }
         }
     }
 

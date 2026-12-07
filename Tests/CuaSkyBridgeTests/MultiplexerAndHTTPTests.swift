@@ -643,7 +643,13 @@ struct MultiplexerAndHTTPTests {
         #expect(snap.httpPort == port)
         let json = snap.toJSON()
         #expect(json["http_bridge"]?["healthy"]?.boolValue == true)
+        #expect(json["http_bridge"]?["host"]?.stringValue == "127.0.0.1")
         #expect(json["bridge_permissions"]?["accessibility"]?.boolValue != nil)
+
+        // ワイルドカード待受指定でもヘルスチェック先が 127.0.0.1 / [::1] へ正規化され接続できること
+        #expect(BridgeDiagnostics.normalizedProbeHost("0.0.0.0") == "127.0.0.1")
+        #expect(BridgeDiagnostics.normalizedProbeHost("::") == "[::1]")
+        #expect(await BridgeDiagnostics.probeHTTPHealth(host: "0.0.0.0", port: port) == true)
 
         await server.stop()
     }
