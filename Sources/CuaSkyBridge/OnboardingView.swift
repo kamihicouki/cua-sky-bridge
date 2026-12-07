@@ -307,7 +307,11 @@ struct OnboardingView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             if !model.snapshot.bridgeScreenRecording {
-                Text("※ macOS の仕様上、スイッチを ON にしたあと下の「ブリッジを再起動（権限反映）」を押すと反映されます。")
+                Text(
+                    model.launchAgentLabel != nil
+                        ? "※ macOS の仕様上、スイッチを ON にしたあと下の「ブリッジを再起動（権限反映）」を押すと反映されます。"
+                        : "※ macOS の仕様上、スイッチを ON にしたあとアプリを一度終了して開き直すと反映されます。"
+                )
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
