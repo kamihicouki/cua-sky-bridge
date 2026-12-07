@@ -66,7 +66,25 @@ cat > "${INSTALL_APP}/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-codesign --force --deep --sign - "${INSTALL_APP}" >/dev/null 2>&1 || true
+# 有効な Developer ID / Apple Development 証明書があれば自動選択し、TCC 権限の継続性を保つ
+SIGN_IDENTITY="${SIGN_IDENTITY:-}"
+if [[ -z "${SIGN_IDENTITY}" ]]; then
+  SIGN_IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  SIGN_IDENTITY="$(printf '%s\n' "${SIGN_IDENTITIES}" | awk '/Developer ID Application:/ { print $2; exit }')"
+  if [[ -z "${SIGN_IDENTITY}" ]]; then
+    SIGN_IDENTITY="$(printf '%s\n' "${SIGN_IDENTITIES}" | awk '/Apple Development:/ { print $2; exit }')"
+  fi
+fi
+
+if [[ -n "${SIGN_IDENTITY}" ]]; then
+  echo "==> Code signing with certificate SHA-1: ${SIGN_IDENTITY}"
+  codesign --force --deep --sign "${SIGN_IDENTITY}" "${INSTALL_APP}"
+else
+  echo "WARNING: No Developer ID / Apple Development identity found; using ad-hoc signature (-)." >&2
+  echo "         Rebuilding will require re-granting macOS TCC permissions." >&2
+  codesign --force --deep --sign - "${INSTALL_APP}"
+fi
+codesign -dv --verbose=2 "${INSTALL_APP}" 2>&1 | grep -E "Identifier=|Authority=|TeamIdentifier=|Signature=" || true
 touch "${INSTALL_APP}"
 
 mkdir -p "$(dirname "${BIN_LINK}")"

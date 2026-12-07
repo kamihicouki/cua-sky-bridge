@@ -306,6 +306,11 @@ struct OnboardingView: View {
             Text("メイン以外のサブディスプレイや仮想ディスプレイ全体を直接キャプチャ（cua_sky_capture_display）するために必要です。メイン画面は未許可でも CuaDriver.app 経由で自動動作します。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if !model.snapshot.bridgeScreenRecording {
+                Text("※ macOS の仕様上、スイッチを ON にしたあと下の「ブリッジを再起動（権限反映）」を押すと反映されます。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
             HStack(spacing: 8) {
                 Button("権限をリクエスト") {
                     model.requestScreenRecordingPermission()
