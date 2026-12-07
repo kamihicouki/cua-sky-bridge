@@ -449,4 +449,102 @@ struct MultiplexerAndHTTPTests {
         )
         #expect(rebootResp["structuredContent"]?["already_restored"]?.boolValue == true)
     }
+
+    @Test("状態保存に失敗した場合はウィンドウ移動を行わず、16インスタンス並行更新でも全件復元できる")
+    func workspacePersistFailureAbortsAndConcurrentInstancesPreserveAll() async throws {
+        actor MockPerWindowUpstream: UpstreamCaller {
+            let wid: Int
+            let pid: Int
+            var currentX: Double = 100
+            var moved = false
+
+            init(wid: Int, pid: Int) {
+                self.wid = wid
+                self.pid = pid
+            }
+
+            func callTool(name: String, arguments: JSONValue) async throws -> JSONValue {
+                switch name {
+                case "set_config":
+                    return JSONRPC.toolResult(text: "ok")
+                case "agent_display":
+                    return JSONRPC.toolResult(
+                        text: "1",
+                        structuredContent: .object([
+                            "displays": .array([
+                                .object(["display_id": .int(99), "x": .double(2000), "y": .double(0), "width": .double(1920), "height": .double(1080)])
+                            ])
+                        ])
+                    )
+                case "list_windows":
+                    return JSONRPC.toolResult(
+                        text: "1",
+                        structuredContent: .object([
+                            "windows": .array([
+                                .object([
+                                    "window_id": .int(Int64(wid)),
+                                    "pid": .int(Int64(pid)),
+                                    "bounds": .object(["x": .double(currentX), "y": .double(120), "width": .double(800), "height": .double(600)])
+                                ])
+                            ])
+                        ])
+                    )
+                case "set_window_frame":
+                    currentX = arguments["x"]?.doubleValue ?? currentX
+                    moved = true
+                    return JSONRPC.toolResult(text: "moved")
+                default:
+                    return JSONRPC.toolResult(text: "ok")
+                }
+            }
+        }
+
+        // 1. 保存失敗（親パスが通常ファイルでディレクトリ作成不能）なら移動せずエラー返却
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cua-sky-ws-conc-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let blockingFile = dir.appendingPathComponent("not-a-dir")
+        try Data("x".utf8).write(to: blockingFile)
+        let badStatePath = blockingFile.appendingPathComponent("staged.json")
+        let badService = WorkspaceSessionService(stateFileURL: badStatePath, currentBootTimeSec: 1000)
+        let badMock = MockPerWindowUpstream(wid: 777, pid: 777)
+
+        let failResp = await badService.execute(
+            arguments: .object(["action": .string("stage_window"), "pid": .int(777), "window_id": .int(777)]),
+            upstream: badMock
+        )
+        #expect(failResp["isError"]?.boolValue == true)
+        #expect(failResp["structuredContent"]?["code"]?.stringValue == "stage_state_persist_failed")
+        #expect(await badMock.moved == false)
+
+        // 2. 同一状態ファイルを共有する16個の独立インスタンスを並行実行しても16件すべて復元できる
+        let sharedState = dir.appendingPathComponent("shared-staged.json")
+        let services = (0..<16).map { _ in WorkspaceSessionService(stateFileURL: sharedState, currentBootTimeSec: 1000) }
+        let mocks = (0..<16).map { i in MockPerWindowUpstream(wid: 100 + i, pid: 1000 + i) }
+
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0..<16 {
+                group.addTask {
+                    _ = await services[i].execute(
+                        arguments: .object(["action": .string("stage_window"), "pid": .int(Int64(1000 + i)), "window_id": .int(Int64(100 + i))]),
+                        upstream: mocks[i]
+                    )
+                }
+            }
+        }
+
+        var restoredCount = 0
+        for i in 0..<16 {
+            _ = await services[i].execute(
+                arguments: .object(["action": .string("restore_window"), "pid": .int(Int64(1000 + i)), "window_id": .int(Int64(100 + i))]),
+                upstream: mocks[i]
+            )
+            if await mocks[i].currentX == 100 {
+                restoredCount += 1
+            }
+        }
+        #expect(restoredCount == 16)
+    }
 }

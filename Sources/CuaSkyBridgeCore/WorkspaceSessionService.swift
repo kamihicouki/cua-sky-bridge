@@ -52,9 +52,27 @@ public actor WorkspaceSessionService {
         }
     }
 
+    private final class StateLockRegistry: @unchecked Sendable {
+        static let shared = StateLockRegistry()
+        private let guardLock = NSLock()
+        private var locks: [String: NSLock] = [:]
+
+        func lock(forPath path: String) -> NSLock {
+            guardLock.withLock {
+                if let existing = locks[path] {
+                    return existing
+                }
+                let created = NSLock()
+                locks[path] = created
+                return created
+            }
+        }
+    }
+
     private let stateFileURL: URL
     private let lockFileURL: URL
     private let currentBootTimeSec: Int64
+    private let inProcessLock: NSLock
 
     public init(stateFileURL: URL? = nil, currentBootTimeSec: Int64? = nil) {
         if let stateFileURL {
@@ -64,8 +82,10 @@ public actor WorkspaceSessionService {
                 .appendingPathComponent(".cache/cua-sky-bridge", isDirectory: true)
             self.stateFileURL = cacheRoot.appendingPathComponent("staged_windows.json")
         }
+        let resolvedPath = self.stateFileURL.standardizedFileURL.path
         self.lockFileURL = self.stateFileURL.appendingPathExtension("lock")
         self.currentBootTimeSec = currentBootTimeSec ?? Self.readSystemBootTimeSec()
+        self.inProcessLock = StateLockRegistry.shared.lock(forPath: resolvedPath)
     }
 
     public func execute(arguments: JSONValue, upstream: UpstreamCaller) async -> JSONValue {
@@ -173,12 +193,22 @@ public actor WorkspaceSessionService {
                 )
             }
 
-            // 現在の起動世代の記録だけ残しつつ、既存の同一ウィンドウ記録があれば上書きしない（別PIDなら新しい対象として更新）
-            withLockedFrames { frames in
-                if let existing = frames[wid], existing.pid == pid {
-                    return
+            // 保存に成功したことを確認してからウィンドウを移動する（保存失敗時は退避を中止する）
+            var insertedNewRecord = false
+            do {
+                try withLockedFrames { frames in
+                    if let existing = frames[wid], existing.pid == pid {
+                        return
+                    }
+                    frames[wid] = current
+                    insertedNewRecord = true
                 }
-                frames[wid] = current
+            } catch {
+                return JSONRPC.toolResult(
+                    text: "Failed to persist original window frame before staging: \(error.localizedDescription)",
+                    structuredContent: .object(["code": .string("stage_state_persist_failed")]),
+                    isError: true
+                )
             }
 
             let targetW = max(320.0, min(current.width, display.width - 80.0))
@@ -199,6 +229,13 @@ public actor WorkspaceSessionService {
             }
             let moveResp = try await upstream.callTool(name: "set_window_frame", arguments: .object(frameArgs))
             if moveResp["isError"]?.boolValue == true {
+                if insertedNewRecord {
+                    _ = try? withLockedFrames { frames in
+                        if frames[wid]?.pid == pid {
+                            frames.removeValue(forKey: wid)
+                        }
+                    }
+                }
                 return moveResp
             }
 
@@ -237,7 +274,7 @@ public actor WorkspaceSessionService {
         }
 
         // ディスクから最新状態を同期読み込み（古い起動世代は自動失効済み）
-        let saved = withLockedFrames { $0[wid] }
+        let saved = (try? withLockedFrames { $0[wid] }) ?? nil
 
         guard let original = saved else {
             return JSONRPC.toolResult(
@@ -294,7 +331,7 @@ public actor WorkspaceSessionService {
                 return moveResp
             }
 
-            withLockedFrames { frames in
+            try? withLockedFrames { frames in
                 if frames[wid]?.pid == pid {
                     frames.removeValue(forKey: wid)
                 }
@@ -325,7 +362,7 @@ public actor WorkspaceSessionService {
         let cfgResp = try? await upstream.callTool(name: "get_config", arguments: .object([:]))
         let cfg = cfgResp?["structuredContent"] ?? .null
 
-        let currentFrames = withLockedFrames { $0 }
+        let currentFrames = (try? withLockedFrames { $0 }) ?? [:]
         let stagedArr = currentFrames.values.sorted(by: { $0.windowID < $1.windowID }).map { $0.toJSON() }
 
         let bridgeAX = AXIsProcessTrusted()
@@ -447,59 +484,60 @@ public actor WorkspaceSessionService {
         return nil
     }
 
-    /// 排他 flock 付きで永続ファイルを読み込み・変換・書き戻しする
-    private func withLockedFrames<T>(_ body: (inout [UInt32: WindowFrame]) -> T) -> T {
-        let dir = stateFileURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    /// 同一プロセス内排他ロック + プロセス間 fcntl ロックの二重排他で永続ファイルを同期更新する
+    private func withLockedFrames<T>(_ body: (inout [UInt32: WindowFrame]) -> T) throws -> T {
+        try inProcessLock.withLock {
+            let dir = stateFileURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        let lockFD = Darwin.open(lockFileURL.path, O_CREAT | O_RDWR, 0o600)
-        if lockFD >= 0 {
-            var lock = Darwin.flock()
-            lock.l_type = Int16(F_WRLCK)
-            lock.l_whence = Int16(SEEK_SET)
-            lock.l_start = 0
-            lock.l_len = 0
-            _ = fcntl(lockFD, F_SETLKW, &lock)
-        }
-        defer {
+            let lockFD = Darwin.open(lockFileURL.path, O_CREAT | O_RDWR, 0o600)
             if lockFD >= 0 {
-                var unlock = Darwin.flock()
-                unlock.l_type = Int16(F_UNLCK)
-                unlock.l_whence = Int16(SEEK_SET)
-                unlock.l_start = 0
-                unlock.l_len = 0
-                _ = fcntl(lockFD, F_SETLKW, &unlock)
-                Darwin.close(lockFD)
+                var lock = Darwin.flock()
+                lock.l_type = Int16(F_WRLCK)
+                lock.l_whence = Int16(SEEK_SET)
+                lock.l_start = 0
+                lock.l_len = 0
+                _ = fcntl(lockFD, F_SETLKW, &lock)
             }
-        }
-
-        var frames: [UInt32: WindowFrame] = [:]
-        var prunedStale = false
-        if let data = try? Data(contentsOf: stateFileURL),
-           let decoded = try? JSONDecoder().decode([String: WindowFrame].self, from: data) {
-            for (k, v) in decoded {
-                guard let wid = UInt32(k) else { continue }
-                // システム再起動前の古いレコードや bootTimeSec 欠落レコードは失効させる
-                if let bt = v.bootTimeSec, bt == currentBootTimeSec {
-                    frames[wid] = v
-                } else {
-                    prunedStale = true
+            defer {
+                if lockFD >= 0 {
+                    var unlock = Darwin.flock()
+                    unlock.l_type = Int16(F_UNLCK)
+                    unlock.l_whence = Int16(SEEK_SET)
+                    unlock.l_start = 0
+                    unlock.l_len = 0
+                    _ = fcntl(lockFD, F_SETLKW, &unlock)
+                    Darwin.close(lockFD)
                 }
             }
-        }
 
-        let before = frames
-        let result = body(&frames)
-        if prunedStale || frames != before {
-            var dict: [String: WindowFrame] = [:]
-            for (k, v) in frames {
-                dict[String(k)] = v
+            var frames: [UInt32: WindowFrame] = [:]
+            var prunedStale = false
+            if let data = try? Data(contentsOf: stateFileURL),
+               let decoded = try? JSONDecoder().decode([String: WindowFrame].self, from: data) {
+                for (k, v) in decoded {
+                    guard let wid = UInt32(k) else { continue }
+                    // システム再起動前の古いレコードや bootTimeSec 欠落レコードは失効させる
+                    if let bt = v.bootTimeSec, bt == currentBootTimeSec {
+                        frames[wid] = v
+                    } else {
+                        prunedStale = true
+                    }
+                }
             }
-            if let data = try? JSONEncoder().encode(dict) {
-                try? data.write(to: stateFileURL, options: .atomic)
+
+            let before = frames
+            let result = body(&frames)
+            if prunedStale || frames != before {
+                var dict: [String: WindowFrame] = [:]
+                for (k, v) in frames {
+                    dict[String(k)] = v
+                }
+                let data = try JSONEncoder().encode(dict)
+                try data.write(to: stateFileURL, options: .atomic)
             }
+            return result
         }
-        return result
     }
 
     public static func readSystemBootTimeSec() -> Int64 {
