@@ -546,5 +546,72 @@ struct MultiplexerAndHTTPTests {
             }
         }
         #expect(restoredCount == 16)
+
+        // 3. 同一ウィンドウへの並行 stage_window で一方が失敗しても他方の復元記録は失われない
+        actor FlakyThenSuccessUpstream: UpstreamCaller {
+            var currentX: Double = 100
+            var currentY: Double = 120
+            var callIndex = 0
+
+            func callTool(name: String, arguments: JSONValue) async throws -> JSONValue {
+                switch name {
+                case "set_config":
+                    return JSONRPC.toolResult(text: "ok")
+                case "agent_display":
+                    return JSONRPC.toolResult(
+                        text: "1",
+                        structuredContent: .object([
+                            "displays": .array([
+                                .object(["display_id": .int(99), "x": .double(2000), "y": .double(0), "width": .double(1920), "height": .double(1080)])
+                            ])
+                        ])
+                    )
+                case "list_windows":
+                    return JSONRPC.toolResult(
+                        text: "1",
+                        structuredContent: .object([
+                            "windows": .array([
+                                .object([
+                                    "window_id": .int(555),
+                                    "pid": .int(4242),
+                                    "bounds": .object(["x": .double(currentX), "y": .double(currentY), "width": .double(800), "height": .double(600)])
+                                ])
+                            ])
+                        ])
+                    )
+                case "set_window_frame":
+                    callIndex += 1
+                    if callIndex == 1 {
+                        try? await Task.sleep(for: .milliseconds(50))
+                        return JSONRPC.toolResult(text: "transient failure", isError: true)
+                    }
+                    currentX = arguments["x"]?.doubleValue ?? currentX
+                    currentY = arguments["y"]?.doubleValue ?? currentY
+                    return JSONRPC.toolResult(text: "moved")
+                default:
+                    return JSONRPC.toolResult(text: "ok")
+                }
+            }
+        }
+
+        let raceState = dir.appendingPathComponent("race-staged.json")
+        let svcA = WorkspaceSessionService(stateFileURL: raceState, currentBootTimeSec: 1000)
+        let svcB = WorkspaceSessionService(stateFileURL: raceState, currentBootTimeSec: 1000)
+        let raceMock = FlakyThenSuccessUpstream()
+
+        async let resA = svcA.execute(arguments: .object(["action": .string("stage_window"), "pid": .int(4242), "window_id": .int(555)]), upstream: raceMock)
+        try? await Task.sleep(for: .milliseconds(10))
+        async let resB = svcB.execute(arguments: .object(["action": .string("stage_window"), "pid": .int(4242), "window_id": .int(555)]), upstream: raceMock)
+        let (rA, rB) = await (resA, resB)
+        #expect(rA["isError"]?.boolValue == true)
+        #expect(rB["isError"]?.boolValue != true)
+        #expect(await raceMock.currentX == 2040)
+
+        let raceRestore = await svcB.execute(
+            arguments: .object(["action": .string("restore_window"), "pid": .int(4242), "window_id": .int(555)]),
+            upstream: raceMock
+        )
+        #expect(raceRestore["structuredContent"]?["already_restored"]?.boolValue == false)
+        #expect(await raceMock.currentX == 100)
     }
 }

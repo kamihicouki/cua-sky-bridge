@@ -69,10 +69,39 @@ public actor WorkspaceSessionService {
         }
     }
 
+    private actor WindowMutationGate {
+        static let shared = WindowMutationGate()
+        private var busyKeys: Set<String> = []
+        private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+        func acquire(key: String) async {
+            while busyKeys.contains(key) {
+                await withCheckedContinuation { cont in
+                    waiters[key, default: []].append(cont)
+                }
+            }
+            busyKeys.insert(key)
+        }
+
+        func release(key: String) {
+            busyKeys.remove(key)
+            if var list = waiters[key], !list.isEmpty {
+                let next = list.removeFirst()
+                if list.isEmpty {
+                    waiters.removeValue(forKey: key)
+                } else {
+                    waiters[key] = list
+                }
+                next.resume()
+            }
+        }
+    }
+
     private let stateFileURL: URL
     private let lockFileURL: URL
     private let currentBootTimeSec: Int64
     private let inProcessLock: NSLock
+    private let resolvedStatePath: String
 
     public init(stateFileURL: URL? = nil, currentBootTimeSec: Int64? = nil) {
         if let stateFileURL {
@@ -83,9 +112,18 @@ public actor WorkspaceSessionService {
             self.stateFileURL = cacheRoot.appendingPathComponent("staged_windows.json")
         }
         let resolvedPath = self.stateFileURL.standardizedFileURL.path
+        self.resolvedStatePath = resolvedPath
         self.lockFileURL = self.stateFileURL.appendingPathExtension("lock")
         self.currentBootTimeSec = currentBootTimeSec ?? Self.readSystemBootTimeSec()
         self.inProcessLock = StateLockRegistry.shared.lock(forPath: resolvedPath)
+    }
+
+    private func withWindowGate(windowID: UInt32, _ body: () async -> JSONValue) async -> JSONValue {
+        let gateKey = "\(resolvedStatePath):\(windowID)"
+        await WindowMutationGate.shared.acquire(key: gateKey)
+        let result = await body()
+        await WindowMutationGate.shared.release(key: gateKey)
+        return result
     }
 
     public func execute(arguments: JSONValue, upstream: UpstreamCaller) async -> JSONValue {
@@ -163,6 +201,13 @@ public actor WorkspaceSessionService {
                 isError: true
             )
         }
+
+        return await withWindowGate(windowID: wid) {
+            await performStageWindow(pid: pid, wid: wid, session: session, upstream: upstream)
+        }
+    }
+
+    private func performStageWindow(pid: Int, wid: UInt32, session: String?, upstream: UpstreamCaller) async -> JSONValue {
 
         do {
             let display = try await ensureVirtualDisplay(
@@ -272,6 +317,13 @@ public actor WorkspaceSessionService {
                 isError: true
             )
         }
+
+        return await withWindowGate(windowID: wid) {
+            await performRestoreWindow(pid: pid, wid: wid, session: session, upstream: upstream)
+        }
+    }
+
+    private func performRestoreWindow(pid: Int, wid: UInt32, session: String?, upstream: UpstreamCaller) async -> JSONValue {
 
         // ディスクから最新状態を同期読み込み（古い起動世代は自動失効済み）
         let saved = (try? withLockedFrames { $0[wid] }) ?? nil
