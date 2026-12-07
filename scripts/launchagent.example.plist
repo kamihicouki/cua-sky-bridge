@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.cua-sky-bridge.http</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/YOUR_USER/Applications/CuaSkyBridge.app/Contents/MacOS/cua-sky-bridge</string>
+    <string>serve-http</string>
+    <string>--host</string>
+    <string>127.0.0.1</string>
+    <string>--port</string>
+    <string>8766</string>
+    <string>--token-file</string>
+    <string>/Users/YOUR_USER/Library/Application Support/CUA MCP Bridge/bearer-token</string>
+    <string>--cua-bin</string>
+    <string>/Users/YOUR_USER/.local/bin/cua-driver</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOUR_USER/Library/Application Support/CUA MCP Bridge/bridge.log</string>
+</dict>
+</plist>

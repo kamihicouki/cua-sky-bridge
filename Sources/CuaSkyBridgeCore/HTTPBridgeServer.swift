@@ -1,0 +1,616 @@
+import Darwin
+import Foundation
+
+/// Bearer トークンファイルの検証と定数時間比較を行うセキュリティユーティリティ
+public enum BearerAuth {
+    public enum TokenFileError: Error, CustomStringConvertible, Sendable {
+        case invalidFile(String)
+        case invalidPermissions(String)
+        case invalidFormat(String)
+
+        public var description: String {
+            switch self {
+            case .invalidFile(let m), .invalidPermissions(let m), .invalidFormat(let m):
+                return m
+            }
+        }
+    }
+
+    /// トークンファイルの所有者・パーミッション (0600)・文字種を検証して読み込む
+    public static func loadValidatedToken(atPath path: String) throws -> String {
+        var st = stat()
+        guard lstat(path, &st) == 0 else {
+            throw TokenFileError.invalidFile("トークンファイルを開けません: \(path)")
+        }
+        // シンボリックリンクは拒否し通常ファイルのみ許可する
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw TokenFileError.invalidFile("トークンファイルは通常ファイルである必要があります")
+        }
+        guard st.st_uid == getuid() else {
+            throw TokenFileError.invalidPermissions("トークンファイルの所有者が一致しません")
+        }
+        guard (st.st_mode & 0o777) == 0o600 else {
+            throw TokenFileError.invalidPermissions("トークンファイルの権限は 0600 が必要です")
+        }
+        let raw = try String(contentsOfFile: path, encoding: .ascii)
+        let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidTokenFormat(token) else {
+            throw TokenFileError.invalidFormat("Bearer トークンの形式が不正です（32〜512文字の英数字/-/_）")
+        }
+        return token
+    }
+
+    public static func isValidTokenFormat(_ token: String) -> Bool {
+        guard token.count >= 32, token.count <= 512 else { return false }
+        for scalar in token.unicodeScalars {
+            let v = scalar.value
+            let ok = (v >= 48 && v <= 57) // 0-9
+                || (v >= 65 && v <= 90) // A-Z
+                || (v >= 97 && v <= 122) // a-z
+                || v == 45 // -
+                || v == 95 // _
+            if !ok { return false }
+        }
+        return true
+    }
+
+    /// タイミング攻撃を防ぐ定数時間比較
+    public static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8)
+        let bb = Array(b.utf8)
+        var diff: UInt8 = ab.count == bb.count ? 0 : 1
+        let maxLen = max(ab.count, bb.count)
+        for i in 0..<maxLen {
+            let lhs: UInt8 = i < ab.count ? ab[i] : 0
+            let rhs: UInt8 = i < bb.count ? bb[i] : 0
+            diff |= (lhs ^ rhs)
+        }
+        return diff == 0
+    }
+}
+
+/// セッション管理付き Streamable HTTP + Bearer 認証 MCP サーバー
+public final class HTTPBridgeServer: @unchecked Sendable {
+    private struct SessionEntry {
+        let multiplexer: BridgeMultiplexer
+        var lastUsed: Date
+    }
+
+    private actor SessionStore {
+        private var sessions: [String: SessionEntry] = [:]
+        private let cuaBin: String
+        private let cuaArgs: [String]
+        private let maxSessions: Int
+        private let idleTTL: TimeInterval
+
+        init(cuaBin: String, cuaArgs: [String], maxSessions: Int = 16, idleTTL: TimeInterval = 600) {
+            self.cuaBin = cuaBin
+            self.cuaArgs = cuaArgs
+            self.maxSessions = maxSessions
+            self.idleTTL = idleTTL
+        }
+
+        func createSession() async -> (id: String, multiplexer: BridgeMultiplexer) {
+            await pruneExpired()
+            if sessions.count >= maxSessions,
+               let oldest = sessions.min(by: { $0.value.lastUsed < $1.value.lastUsed }) {
+                let evicted = sessions.removeValue(forKey: oldest.key)
+                await evicted?.multiplexer.close()
+            }
+            let sid = UUID().uuidString.lowercased()
+            let upstream = UpstreamProcessSession(executablePath: cuaBin, arguments: cuaArgs)
+            let mux = BridgeMultiplexer(upstream: upstream)
+            sessions[sid] = SessionEntry(multiplexer: mux, lastUsed: Date())
+            return (sid, mux)
+        }
+
+        func multiplexer(for sessionID: String) -> BridgeMultiplexer? {
+            guard var entry = sessions[sessionID] else { return nil }
+            entry.lastUsed = Date()
+            sessions[sessionID] = entry
+            return entry.multiplexer
+        }
+
+        func removeSession(_ sessionID: String) async -> Bool {
+            guard let removed = sessions.removeValue(forKey: sessionID) else {
+                return false
+            }
+            await removed.multiplexer.close()
+            return true
+        }
+
+        func pruneExpired() async {
+            let cutoff = Date().addingTimeInterval(-idleTTL)
+            let expiredIDs = sessions.filter { $0.value.lastUsed < cutoff }.map(\.key)
+            for id in expiredIDs {
+                if let entry = sessions.removeValue(forKey: id) {
+                    await entry.multiplexer.close()
+                }
+            }
+        }
+
+        func closeAll() async {
+            let all = sessions
+            sessions.removeAll()
+            for (_, entry) in all {
+                await entry.multiplexer.close()
+            }
+        }
+    }
+
+    private let host: String
+    private let requestedPort: UInt16
+    private let expectedAuthHeader: String
+    private let store: SessionStore
+    private let maxBodyBytes: Int
+
+    private var listenFD: Int32 = -1
+    private var acceptQueue: DispatchQueue?
+    private let stateLock = NSLock()
+    private var isStopped = false
+    public private(set) var boundPort: UInt16 = 0
+
+    public init(
+        host: String = "127.0.0.1",
+        port: UInt16 = 8766,
+        bearerToken: String,
+        cuaBin: String,
+        cuaArgs: [String] = ["mcp"],
+        maxBodyBytes: Int = 16 * 1024 * 1024
+    ) {
+        self.host = host
+        self.requestedPort = port
+        self.expectedAuthHeader = "Bearer \(bearerToken)"
+        self.store = SessionStore(cuaBin: cuaBin, cuaArgs: cuaArgs)
+        self.maxBodyBytes = maxBodyBytes
+    }
+
+    /// サーバーを起動してリッスンを開始する（ノンブロッキング）
+    public func start() throws {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        var yes: Int32 = 1
+        Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = requestedPort.bigEndian
+        if inet_pton(AF_INET, host, &addr.sin_addr) != 1 {
+            Darwin.close(fd)
+            throw NSError(domain: "HTTPBridgeServer", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Invalid IPv4 bind address: \(host)"
+            ])
+        }
+
+        let bindResult = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+
+        guard Darwin.listen(fd, 64) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+
+        var boundAddr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &len)
+            }
+        }
+        self.boundPort = UInt16(bigEndian: boundAddr.sin_port)
+        self.listenFD = fd
+
+        let queue = DispatchQueue(label: "io.github.kamihicouki.cua-sky-bridge.accept", qos: .userInitiated)
+        self.acceptQueue = queue
+        queue.async { [weak self] in
+            self?.acceptLoop(listenFD: fd)
+        }
+    }
+
+    private func markStoppedAndTakeListenFD() -> Int32? {
+        stateLock.withLock {
+            if isStopped { return nil }
+            isStopped = true
+            let fd = listenFD
+            listenFD = -1
+            return fd
+        }
+    }
+
+    public func stop() async {
+        if let fd = markStoppedAndTakeListenFD(), fd >= 0 {
+            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
+        await store.closeAll()
+    }
+
+    private func shouldStop() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return isStopped
+    }
+
+    private func acceptLoop(listenFD: Int32) {
+        while !shouldStop() {
+            var clientAddr = sockaddr_storage()
+            var addrLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.accept(listenFD, $0, &addrLen)
+                }
+            }
+            if clientFD < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+
+            // SIGPIPE でのプロセス終了を防ぐ
+            var noSigPipe: Int32 = 1
+            Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+            Task.detached(priority: .userInitiated) { [weak self] in
+                await self?.handleConnection(fd: clientFD)
+            }
+        }
+    }
+
+    private struct ParsedRequest {
+        let method: String
+        let path: String
+        let headers: [(name: String, value: String)]
+        let body: Data
+        let wantsClose: Bool
+    }
+
+    private func handleConnection(fd: Int32) async {
+        defer { Darwin.close(fd) }
+
+        var tv = timeval(tv_sec: 30, tv_usec: 0)
+        Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var buffer = Data()
+        while !shouldStop() {
+            let parseOutcome = readNextRequest(fd: fd, buffer: &buffer)
+            switch parseOutcome {
+            case .eof:
+                return
+            case .error(let status, let payload):
+                _ = writeHTTPResponse(fd: fd, status: status, reason: reasonPhrase(status), headers: [("Connection", "close")], body: payload)
+                return
+            case .request(let req):
+                let resp = await routeRequest(req)
+                var outHeaders = resp.headers
+                if req.wantsClose {
+                    outHeaders.append(("Connection", "close"))
+                } else {
+                    outHeaders.append(("Connection", "keep-alive"))
+                }
+                let ok = writeHTTPResponse(
+                    fd: fd,
+                    status: resp.status,
+                    reason: reasonPhrase(resp.status),
+                    headers: outHeaders,
+                    body: resp.body
+                )
+                if !ok || req.wantsClose {
+                    return
+                }
+            }
+        }
+    }
+
+    private enum ReadOutcome {
+        case eof
+        case error(Int, Data)
+        case request(ParsedRequest)
+    }
+
+    private func readNextRequest(fd: Int32, buffer: inout Data) -> ReadOutcome {
+        let separator = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        var temp = [UInt8](repeating: 0, count: 16384)
+
+        while buffer.range(of: separator) == nil {
+            if buffer.count > 64 * 1024 {
+                return .error(431, Data(#"{"error":"headers_too_large"}"#.utf8))
+            }
+            let n = Darwin.recv(fd, &temp, temp.count, 0)
+            if n <= 0 {
+                return .eof
+            }
+            buffer.append(temp, count: n)
+        }
+
+        guard let headerEndRange = buffer.range(of: separator) else {
+            return .eof
+        }
+        let headerData = buffer.subdata(in: 0..<headerEndRange.lowerBound)
+        buffer.removeSubrange(0..<headerEndRange.upperBound)
+
+        guard let headerStr = String(data: headerData, encoding: .isoLatin1) else {
+            return .error(400, Data(#"{"error":"invalid_header_encoding"}"#.utf8))
+        }
+        let lines = headerStr.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else {
+            return .error(400, Data(#"{"error":"empty_request"}"#.utf8))
+        }
+        let reqParts = requestLine.split(separator: " ", omittingEmptySubsequences: false)
+        guard reqParts.count >= 3 else {
+            return .error(400, Data(#"{"error":"invalid_request_line"}"#.utf8))
+        }
+
+        let method = String(reqParts[0]).uppercased()
+        let rawTarget = String(reqParts[1])
+        let path = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawTarget
+        let httpVersion = String(reqParts[2])
+
+        var headers: [(name: String, value: String)] = []
+        var transferEncodingPresent = false
+        var contentLengths: [String] = []
+        var connectionHeader = ""
+
+        for line in lines.dropFirst() where !line.isEmpty {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+            let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            headers.append((name, value))
+            let lower = name.lowercased()
+            if lower == "transfer-encoding" {
+                transferEncodingPresent = true
+            } else if lower == "content-length" {
+                contentLengths.append(value)
+            } else if lower == "connection" {
+                connectionHeader = value.lowercased()
+            }
+        }
+
+        if transferEncodingPresent || contentLengths.count > 1 {
+            return .error(400, Data(#"{"error":"invalid_framing"}"#.utf8))
+        }
+
+        let contentLength: Int
+        if let rawLen = contentLengths.first {
+            guard let parsed = Int(rawLen), parsed >= 0 else {
+                return .error(400, Data(#"{"error":"invalid_content_length"}"#.utf8))
+            }
+            contentLength = parsed
+        } else {
+            contentLength = 0
+        }
+
+        if contentLength > maxBodyBytes {
+            return .error(413, Data(#"{"error":"body_too_large"}"#.utf8))
+        }
+
+        while buffer.count < contentLength {
+            let n = Darwin.recv(fd, &temp, temp.count, 0)
+            if n <= 0 {
+                return .eof
+            }
+            buffer.append(temp, count: n)
+        }
+
+        let body = contentLength > 0 ? buffer.subdata(in: 0..<contentLength) : Data()
+        if contentLength > 0 {
+            buffer.removeSubrange(0..<contentLength)
+        }
+
+        let wantsClose = connectionHeader.contains("close") || (httpVersion == "HTTP/1.0" && !connectionHeader.contains("keep-alive"))
+        return .request(ParsedRequest(
+            method: method,
+            path: path,
+            headers: headers,
+            body: body,
+            wantsClose: wantsClose
+        ))
+    }
+
+    private struct RoutedResponse {
+        let status: Int
+        let headers: [(String, String)]
+        let body: Data
+    }
+
+    private func routeRequest(_ req: ParsedRequest) async -> RoutedResponse {
+        if req.path == "/healthz" && req.method == "GET" {
+            return RoutedResponse(
+                status: 200,
+                headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
+                body: Data("{\"status\":\"ok\"}\n".utf8)
+            )
+        }
+
+        if req.path != "/mcp" {
+            return RoutedResponse(
+                status: 404,
+                headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
+                body: Data(#"{"error":"not_found"}"#.utf8)
+            )
+        }
+
+        // ブラウザのクロスオリジン呼び出しは常に拒否する
+        if req.headers.contains(where: { $0.name.lowercased() == "origin" }) {
+            return RoutedResponse(
+                status: 403,
+                headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
+                body: Data(#"{"error":"origin_not_allowed"}"#.utf8)
+            )
+        }
+
+        let authHeaders = req.headers.filter { $0.name.lowercased() == "authorization" }
+        guard authHeaders.count == 1,
+              BearerAuth.constantTimeEquals(authHeaders[0].value, expectedAuthHeader) else {
+            return RoutedResponse(
+                status: 401,
+                headers: [
+                    ("Content-Type", "application/json"),
+                    ("Cache-Control", "no-store"),
+                    ("WWW-Authenticate", #"Bearer realm="cua-mcp""#),
+                ],
+                body: Data(#"{"error":"unauthorized"}"#.utf8)
+            )
+        }
+
+        let sessionHeader = req.headers.first { $0.name.lowercased() == "mcp-session-id" }?.value
+
+        if req.method == "GET" {
+            return RoutedResponse(
+                status: 405,
+                headers: [
+                    ("Content-Type", "application/json"),
+                    ("Allow", "POST, DELETE"),
+                    ("Cache-Control", "no-store"),
+                ],
+                body: Data(#"{"error":"method_not_allowed"}"#.utf8)
+            )
+        }
+
+        if req.method == "DELETE" {
+            if let sid = sessionHeader {
+                _ = await store.removeSession(sid)
+            }
+            return RoutedResponse(
+                status: 204,
+                headers: [("Cache-Control", "no-store")],
+                body: Data()
+            )
+        }
+
+        if req.method != "POST" {
+            return RoutedResponse(
+                status: 405,
+                headers: [("Content-Type", "application/json"), ("Allow", "POST, DELETE")],
+                body: Data(#"{"error":"method_not_allowed"}"#.utf8)
+            )
+        }
+
+        let message: JSONValue
+        do {
+            message = try JSONValue.parse(data: req.body)
+        } catch {
+            return RoutedResponse(
+                status: 400,
+                headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
+                body: Data(#"{"error":"invalid_json"}"#.utf8)
+            )
+        }
+
+        let method = message["method"]?.stringValue
+        let activeSessionID: String
+        let mux: BridgeMultiplexer
+        var ephemeralOneShot = false
+
+        if method == "initialize" {
+            let created = await store.createSession()
+            activeSessionID = created.id
+            mux = created.multiplexer
+        } else if let sid = sessionHeader, !sid.isEmpty {
+            guard let existing = await store.multiplexer(for: sid) else {
+                return RoutedResponse(
+                    status: 404,
+                    headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
+                    body: Data(#"{"error":"session_not_found"}"#.utf8)
+                )
+            }
+            activeSessionID = sid
+            mux = existing
+        } else {
+            // セッションID無しの単発呼び出し互換モード
+            let created = await store.createSession()
+            activeSessionID = created.id
+            mux = created.multiplexer
+            ephemeralOneShot = true
+        }
+
+        let reply = await mux.handleMessage(message)
+        if ephemeralOneShot {
+            _ = await store.removeSession(activeSessionID)
+        }
+
+        // JSON-RPC Notification（notifications/initialized 等）は 202 Accepted を返す
+        guard let reply else {
+            return RoutedResponse(
+                status: 202,
+                headers: [
+                    ("Mcp-Session-Id", activeSessionID),
+                    ("Cache-Control", "no-store"),
+                ],
+                body: Data()
+            )
+        }
+
+        let bodyData = (try? reply.serializedData()) ?? Data("{}".utf8)
+        return RoutedResponse(
+            status: 200,
+            headers: [
+                ("Content-Type", "application/json"),
+                ("Mcp-Session-Id", activeSessionID),
+                ("Cache-Control", "no-store"),
+            ],
+            body: bodyData
+        )
+    }
+
+    private func writeHTTPResponse(
+        fd: Int32,
+        status: Int,
+        reason: String,
+        headers: [(String, String)],
+        body: Data
+    ) -> Bool {
+        var head = "HTTP/1.1 \(status) \(reason)\r\n"
+        for (k, v) in headers {
+            head += "\(k): \(v)\r\n"
+        }
+        if status != 204 {
+            head += "Content-Length: \(body.count)\r\n"
+        }
+        head += "\r\n"
+
+        var packet = Data(head.utf8)
+        packet.append(body)
+
+        return packet.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return true }
+            var sent = 0
+            while sent < packet.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), packet.count - sent, 0)
+                if n <= 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                sent += n
+            }
+            return true
+        }
+    }
+
+    private func reasonPhrase(_ status: Int) -> String {
+        switch status {
+        case 200: return "OK"
+        case 202: return "Accepted"
+        case 204: return "No Content"
+        case 400: return "Bad Request"
+        case 401: return "Unauthorized"
+        case 403: return "Forbidden"
+        case 404: return "Not Found"
+        case 405: return "Method Not Allowed"
+        case 413: return "Payload Too Large"
+        case 431: return "Request Header Fields Too Large"
+        default: return "Error"
+        }
+    }
+}
