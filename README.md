@@ -66,6 +66,20 @@ cd cua-sky-bridge
 ~/.local/bin/cua-sky-bridge doctor
 ```
 
+### メニューバー常駐と初期設定ガイダンス GUI
+
+`CuaSkyBridge.app` には専用アイコン・メニューバー常駐ステータス表示・日本語のステップ形式初期設定ガイドが含まれています。
+
+- **初期設定・権限ガイドを開く**:
+  ```bash
+  open ~/Applications/CuaSkyBridge.app
+  # または
+  ~/.local/bin/cua-sky-bridge gui
+  ```
+  `cua-driver` の導入確認、アクセシビリティ／画面収録の権限リクエスト、システム設定の該当ページ直リンク、検出済みディスプレイ＆Space 状況、MCP 設定コピーを 1 画面で行えます（LaunchAgent で既にメニューバー常駐中の場合は既存ウィンドウが前面表示され、二重起動しません）。
+- **HTTP ブリッジをメニューバー常駐付きで起動する**:
+  `serve-http` に `--menubar`（および任意で `--launchagent-label <label>`）を付けると、単一プロセスのままメニューバーに稼働アイコンを表示します（HTTP 稼働状態・権限状態の確認や再起動をメニューから行えます）。
+
 ### TCC 権限について
 
 - **未付与でもそのまま動作する機能**:

@@ -6,8 +6,11 @@ import Foundation
 @main
 struct CuaSkyBridgeCLI {
     static func main() async {
-        let args = Array(CommandLine.arguments.dropFirst())
-        if args.isEmpty || args.contains("--help") || args.contains("-h") {
+        let rawArgs = Array(CommandLine.arguments.dropFirst())
+        // Finder / LaunchServices 経由のダブルクリック起動時は "-psn_..." 引数が渡る場合がある
+        let args = rawArgs.filter { !$0.hasPrefix("-psn_") }
+
+        if args.contains("--help") || args.contains("-h") {
             printUsage()
             return
         }
@@ -16,10 +19,42 @@ struct CuaSkyBridgeCLI {
             return
         }
 
+        // 引数なしでアプリを起動した場合は、メニューバー常駐 + 初期設定・権限ガイドウィンドウを表示する
+        if args.isEmpty {
+            let cuaBin = resolveDefaultCuaBin()
+            await MainActor.run {
+                MenuBarAppController.run(
+                    cuaBin: cuaBin,
+                    httpHost: "127.0.0.1",
+                    httpPort: 8766,
+                    launchAgentLabel: nil,
+                    httpServer: nil,
+                    showWindowOnLaunch: true
+                )
+            }
+            return
+        }
+
         let cmd = args[0]
         let rest = Array(args.dropFirst())
 
         switch cmd {
+        case "gui":
+            let cuaBin = parseOption("--cua-bin", in: rest) ?? resolveDefaultCuaBin()
+            let portStr = parseOption("--http-port", in: rest) ?? "8766"
+            let port = UInt16(portStr) ?? 8766
+            let launchLabel = parseOption("--launchagent-label", in: rest)
+            await MainActor.run {
+                MenuBarAppController.run(
+                    cuaBin: cuaBin,
+                    httpHost: "127.0.0.1",
+                    httpPort: port,
+                    launchAgentLabel: launchLabel,
+                    httpServer: nil,
+                    showWindowOnLaunch: true
+                )
+            }
+
         case "mcp":
             let cuaBin = parseOption("--cua-bin", in: rest) ?? resolveDefaultCuaBin()
             let code = await StdioTransport.run(cuaBin: cuaBin)
@@ -37,6 +72,8 @@ struct CuaSkyBridgeCLI {
                 exit(1)
             }
             let cuaBin = parseOption("--cua-bin", in: rest) ?? resolveDefaultCuaBin()
+            let withMenubar = rest.contains("--menubar")
+            let launchLabel = parseOption("--launchagent-label", in: rest)
 
             let token: String
             do {
@@ -60,7 +97,21 @@ struct CuaSkyBridgeCLI {
                 exit(1)
             }
 
-            // SIGINT / SIGTERM 受信まで待機
+            if withMenubar {
+                await MainActor.run {
+                    MenuBarAppController.run(
+                        cuaBin: cuaBin,
+                        httpHost: host,
+                        httpPort: server.boundPort,
+                        launchAgentLabel: launchLabel,
+                        httpServer: server,
+                        showWindowOnLaunch: false
+                    )
+                }
+                return
+            }
+
+            // ヘッドレスモード：SIGINT / SIGTERM 受信まで待機
             let sigSourceInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
             let sigSourceTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
             signal(SIGINT, SIG_IGN)
@@ -85,8 +136,10 @@ struct CuaSkyBridgeCLI {
 
         case "doctor":
             let cuaBin = parseOption("--cua-bin", in: rest) ?? resolveDefaultCuaBin()
+            let portStr = parseOption("--http-port", in: rest)
+            let httpPort = portStr.flatMap { UInt16($0) }
             let asJSON = rest.contains("--json")
-            await runDoctor(cuaBin: cuaBin, asJSON: asJSON)
+            await runDoctor(cuaBin: cuaBin, httpPort: httpPort, asJSON: asJSON)
 
         default:
             fputs("不明なサブコマンド: \(cmd)\n", stderr)
@@ -95,60 +148,25 @@ struct CuaSkyBridgeCLI {
         }
     }
 
-    private static func runDoctor(cuaBin: String, asJSON: Bool) async {
-        let displays = TopologyService.collectDisplays()
-        let activeSpace = SkyLightBridge.shared.activeSpaceID()
-        let axTrusted = AXIsProcessTrusted()
-        let screenOK = CGPreflightScreenCaptureAccess()
-        let remoteTokenSupported = SkyLightBridge.shared.supportsRemoteToken
-        let spaceEnumSupported = SkyLightBridge.shared.supportsSpaceEnumeration
-        let cuaExists = FileManager.default.isExecutableFile(atPath: cuaBin)
-
-        var cuaVersion = "unknown"
-        if cuaExists {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: cuaBin)
-            proc.arguments = ["--version"]
-            let pipe = Pipe()
-            proc.standardOutput = pipe
-            proc.standardError = FileHandle.nullDevice
-            if (try? proc.run()) != nil {
-                proc.waitUntilExit()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                cuaVersion = String(data: data, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? "unknown"
-            }
-        }
+    private static func runDoctor(cuaBin: String, httpPort: UInt16?, asJSON: Bool) async {
+        let snap = await BridgeDiagnostics.collect(cuaBin: cuaBin, httpPort: httpPort)
 
         if asJSON {
-            let obj: JSONValue = .object([
-                "bridge_version": .string(BridgeMultiplexer.bridgeVersion),
-                "cua_bin": .string(cuaBin),
-                "cua_executable": .bool(cuaExists),
-                "cua_version": .string(cuaVersion),
-                "bridge_permissions": .object([
-                    "accessibility": .bool(axTrusted),
-                    "screen_recording": .bool(screenOK),
-                ]),
-                "skylight": .object([
-                    "remote_token_supported": .bool(remoteTokenSupported),
-                    "space_enum_supported": .bool(spaceEnumSupported),
-                    "active_space_id": activeSpace.map { .int(Int64($0)) } ?? .null,
-                ]),
-                "displays": .array(displays.map { $0.toJSON() }),
-            ])
-            print((try? obj.serializedString(prettyPrinted: true)) ?? "{}")
+            print((try? snap.toJSON().serializedString(prettyPrinted: true)) ?? "{}")
             return
         }
 
-        print("cua-sky-bridge \(BridgeMultiplexer.bridgeVersion)")
-        print("  cua-driver:        \(cuaExists ? "✅" : "❌") \(cuaBin) (\(cuaVersion))")
-        print("  SkyLight Spaces:   \(spaceEnumSupported ? "✅" : "❌") (active_space_id=\(activeSpace.map(String.init) ?? "unknown"))")
-        print("  AX RemoteToken:    \(remoteTokenSupported ? "✅" : "❌")")
-        print("  Bridge AX TCC:     \(axTrusted ? "✅ on" : "⚠️ off (CuaDriver.app fallback active; grant CuaSkyBridge.app for off-Space native AX)")")
-        print("  Bridge Screen TCC: \(screenOK ? "✅ on" : "⚠️ off (primary display falls back to CuaDriver.app; grant CuaSkyBridge.app for sub-display capture)")")
-        print("  Active Displays:   \(displays.count)")
-        for d in displays {
+        print("cua-sky-bridge \(snap.bridgeVersion)")
+        print("  cua-driver:        \(snap.cuaExecutable ? "✅" : "❌") \(snap.cuaBin) (\(snap.cuaVersion))")
+        print("  SkyLight Spaces:   \(snap.spaceEnumSupported ? "✅" : "❌") (active_space_id=\(snap.activeSpaceID.map(String.init) ?? "unknown"))")
+        print("  AX RemoteToken:    \(snap.remoteTokenSupported ? "✅" : "❌")")
+        print("  Bridge AX TCC:     \(snap.bridgeAXTrusted ? "✅ on" : "⚠️ off (CuaDriver.app fallback active; grant CuaSkyBridge.app for off-Space native AX)")")
+        print("  Bridge Screen TCC: \(snap.bridgeScreenRecording ? "✅ on" : "⚠️ off (primary display falls back to CuaDriver.app; grant CuaSkyBridge.app for sub-display capture)")")
+        if let port = snap.httpPort {
+            print("  HTTP Bridge:       \(snap.httpHealthy ? "✅ listening" : "⚠️ unreachable") (\(snap.httpHost):\(port))")
+        }
+        print("  Active Displays:   \(snap.displays.count)")
+        for d in snap.displays {
             print("    - display_id=\(d.displayID) main=\(d.isMain) bounds=(\(Int(d.x)),\(Int(d.y)),\(Int(d.width))x\(Int(d.height))) scale=\(d.scaleFactor) current_space=\(d.currentSpaceID.map(String.init) ?? "?")")
         }
     }
@@ -179,9 +197,11 @@ struct CuaSkyBridgeCLI {
         cua-sky-bridge \(BridgeMultiplexer.bridgeVersion) - Non-intrusive multi-Space & multi-display MCP multiplexer for Cua Driver
 
         USAGE:
+          cua-sky-bridge                              初期設定・権限ガイド GUI を開く
+          cua-sky-bridge gui [--http-port 8766] [--launchagent-label <label>]
           cua-sky-bridge mcp [--cua-bin <path>]
-          cua-sky-bridge serve-http [--host 127.0.0.1] [--port 8766] --token-file <path> [--cua-bin <path>]
-          cua-sky-bridge doctor [--cua-bin <path>] [--json]
+          cua-sky-bridge serve-http [--host 127.0.0.1] [--port 8766] --token-file <path> [--cua-bin <path>] [--menubar] [--launchagent-label <label>]
+          cua-sky-bridge doctor [--cua-bin <path>] [--http-port <port>] [--json]
           cua-sky-bridge --version
         """)
     }

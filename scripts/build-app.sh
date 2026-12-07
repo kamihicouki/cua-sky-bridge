@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# CuaSkyBridge.app バンドルをビルドし、ローカルユーザー環境へインストールするスクリプト
+# CuaSkyBridge.app バンドル（アイコン・メニューバー常駐・初期設定GUI含む）をビルドしインストールするスクリプト
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
@@ -19,10 +19,17 @@ if [[ ! -x "${RELEASE_BIN}" ]]; then
   exit 1
 fi
 
+echo "==> Generating AppIcon.icns..."
+ICON_TMP="$(mktemp -d)"
+trap 'rm -rf "${ICON_TMP}"' EXIT
+ICONSET_DIR="${ICON_TMP}/AppIcon.iconset"
+swift "${SCRIPT_DIR}/generate-icon.swift" "${ICONSET_DIR}"
+
 echo "==> Packaging ${INSTALL_APP}..."
-mkdir -p "${INSTALL_APP}/Contents/MacOS"
+mkdir -p "${INSTALL_APP}/Contents/MacOS" "${INSTALL_APP}/Contents/Resources"
 cp "${RELEASE_BIN}" "${INSTALL_APP}/Contents/MacOS/cua-sky-bridge"
 chmod 755 "${INSTALL_APP}/Contents/MacOS/cua-sky-bridge"
+/usr/bin/iconutil -c icns "${ICONSET_DIR}" -o "${INSTALL_APP}/Contents/Resources/AppIcon.icns"
 
 cat > "${INSTALL_APP}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -30,9 +37,13 @@ cat > "${INSTALL_APP}/Contents/Info.plist" <<EOF
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key>
-  <string>en</string>
+  <string>ja</string>
+  <key>CFBundleDisplayName</key>
+  <string>CuaSkyBridge</string>
   <key>CFBundleExecutable</key>
   <string>cua-sky-bridge</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>${BUNDLE_ID}</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -45,20 +56,24 @@ cat > "${INSTALL_APP}/Contents/Info.plist" <<EOF
   <string>${VERSION}</string>
   <key>CFBundleVersion</key>
   <string>1</string>
-  <key>LSBackgroundOnly</key>
-  <true/>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
 </dict>
 </plist>
 EOF
 
 codesign --force --deep --sign - "${INSTALL_APP}" >/dev/null 2>&1 || true
+touch "${INSTALL_APP}"
 
 mkdir -p "$(dirname "${BIN_LINK}")"
 ln -sf "${INSTALL_APP}/Contents/MacOS/cua-sky-bridge" "${BIN_LINK}"
 
 echo "==> Installed:"
 echo "  App bundle: ${INSTALL_APP}"
+echo "  Icon file:  ${INSTALL_APP}/Contents/Resources/AppIcon.icns"
 echo "  CLI link:   ${BIN_LINK}"
 "${BIN_LINK}" --version

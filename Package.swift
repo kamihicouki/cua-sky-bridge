@@ -40,6 +40,12 @@ let package = Package(
             path: "Sources/CuaSkyBridge",
             swiftSettings: [
                 .swiftLanguageMode(.v6)
+            ],
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("SwiftUI"),
+                .linkedFramework("ApplicationServices"),
+                .linkedFramework("CoreGraphics")
             ]
         ),
         .testTarget(

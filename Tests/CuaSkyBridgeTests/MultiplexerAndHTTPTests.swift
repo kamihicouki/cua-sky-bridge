@@ -614,4 +614,37 @@ struct MultiplexerAndHTTPTests {
         #expect(raceRestore["structuredContent"]?["already_restored"]?.boolValue == false)
         #expect(await raceMock.currentX == 100)
     }
+
+    @Test("BridgeDiagnosticsがHTTPヘルスチェックとJSON出力を正しく生成する")
+    func diagnosticsCollectsHTTPHealthAndJSON() async throws {
+        let scriptURL = try Self.makeMockUpstreamScript()
+        defer { try? FileManager.default.removeItem(at: scriptURL.deletingLastPathComponent()) }
+
+        let token = "test_token_value_1234567890_ABCDEFGHIJ"
+        let server = HTTPBridgeServer(
+            host: "127.0.0.1",
+            port: 0,
+            bearerToken: token,
+            cuaBin: "/usr/bin/python3",
+            cuaArgs: [scriptURL.path]
+        )
+        try server.start()
+        let port = server.boundPort
+
+        let snap = await BridgeDiagnostics.collect(
+            cuaBin: "/usr/bin/python3",
+            httpHost: "127.0.0.1",
+            httpPort: port,
+            cachedCuaVersion: "mock 0.73.3"
+        )
+        #expect(snap.cuaExecutable == true)
+        #expect(snap.cuaVersion == "mock 0.73.3")
+        #expect(snap.httpHealthy == true)
+        #expect(snap.httpPort == port)
+        let json = snap.toJSON()
+        #expect(json["http_bridge"]?["healthy"]?.boolValue == true)
+        #expect(json["bridge_permissions"]?["accessibility"]?.boolValue != nil)
+
+        await server.stop()
+    }
 }

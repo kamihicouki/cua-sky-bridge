@@ -1,0 +1,170 @@
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+/// GUI・メニューバー・CLI `doctor` で共有するシステム診断スナップショット
+public struct BridgeStatusSnapshot: Sendable, Equatable {
+    public let bridgeVersion: String
+    public let cuaBin: String
+    public let cuaExecutable: Bool
+    public let cuaVersion: String
+    public let bridgeAXTrusted: Bool
+    public let bridgeScreenRecording: Bool
+    public let remoteTokenSupported: Bool
+    public let spaceEnumSupported: Bool
+    public let activeSpaceID: UInt64?
+    public let displays: [DisplayDescriptor]
+    public let httpHost: String
+    public let httpPort: UInt16?
+    public let httpHealthy: Bool
+
+    public init(
+        bridgeVersion: String,
+        cuaBin: String,
+        cuaExecutable: Bool,
+        cuaVersion: String,
+        bridgeAXTrusted: Bool,
+        bridgeScreenRecording: Bool,
+        remoteTokenSupported: Bool,
+        spaceEnumSupported: Bool,
+        activeSpaceID: UInt64?,
+        displays: [DisplayDescriptor],
+        httpHost: String,
+        httpPort: UInt16?,
+        httpHealthy: Bool
+    ) {
+        self.bridgeVersion = bridgeVersion
+        self.cuaBin = cuaBin
+        self.cuaExecutable = cuaExecutable
+        self.cuaVersion = cuaVersion
+        self.bridgeAXTrusted = bridgeAXTrusted
+        self.bridgeScreenRecording = bridgeScreenRecording
+        self.remoteTokenSupported = remoteTokenSupported
+        self.spaceEnumSupported = spaceEnumSupported
+        self.activeSpaceID = activeSpaceID
+        self.displays = displays
+        self.httpHost = httpHost
+        self.httpPort = httpPort
+        self.httpHealthy = httpHealthy
+    }
+
+    /// すべての権限とコンポーネントが揃っているか
+    public var isFullyReady: Bool {
+        cuaExecutable && bridgeAXTrusted && bridgeScreenRecording
+    }
+
+    /// `cua-sky-bridge doctor --json` 用の JSON 表現
+    public func toJSON() -> JSONValue {
+        .object([
+            "bridge_version": .string(bridgeVersion),
+            "cua_bin": .string(cuaBin),
+            "cua_executable": .bool(cuaExecutable),
+            "cua_version": .string(cuaVersion),
+            "bridge_permissions": .object([
+                "accessibility": .bool(bridgeAXTrusted),
+                "screen_recording": .bool(bridgeScreenRecording),
+            ]),
+            "skylight": .object([
+                "remote_token_supported": .bool(remoteTokenSupported),
+                "space_enum_supported": .bool(spaceEnumSupported),
+                "active_space_id": activeSpaceID.map { .int(Int64($0)) } ?? .null,
+            ]),
+            "http_bridge": .object([
+                "host": .string(httpHost),
+                "port": httpPort.map { .int(Int64($0)) } ?? .null,
+                "healthy": .bool(httpHealthy),
+            ]),
+            "displays": .array(displays.map { $0.toJSON() }),
+        ])
+    }
+}
+
+/// 現在の環境・TCC権限・ディスプレイ/Space・HTTPブリッジ稼働状況を収集するユーティリティ
+public enum BridgeDiagnostics {
+    public static func collect(
+        cuaBin: String,
+        httpHost: String = "127.0.0.1",
+        httpPort: UInt16? = nil,
+        inProcessHTTPHealthy: Bool? = nil,
+        cachedCuaVersion: String? = nil,
+        skyLight: SkyLightBridge = .shared
+    ) async -> BridgeStatusSnapshot {
+        let cuaExists = FileManager.default.isExecutableFile(atPath: cuaBin)
+        let cuaVersion: String
+        if let cached = cachedCuaVersion, !cached.isEmpty, cached != "unknown" {
+            cuaVersion = cached
+        } else if cuaExists {
+            cuaVersion = await readCuaVersion(cuaBin: cuaBin)
+        } else {
+            cuaVersion = "not installed"
+        }
+
+        let displays = TopologyService.collectDisplays(skyLight: skyLight)
+        let activeSpace = skyLight.activeSpaceID()
+        let axTrusted = AXIsProcessTrusted()
+        let screenOK = CGPreflightScreenCaptureAccess()
+
+        let httpHealthy: Bool
+        if let direct = inProcessHTTPHealthy {
+            httpHealthy = direct
+        } else if let port = httpPort, port > 0 {
+            httpHealthy = await probeHTTPHealth(host: httpHost, port: port)
+        } else {
+            httpHealthy = false
+        }
+
+        return BridgeStatusSnapshot(
+            bridgeVersion: BridgeMultiplexer.bridgeVersion,
+            cuaBin: cuaBin,
+            cuaExecutable: cuaExists,
+            cuaVersion: cuaVersion,
+            bridgeAXTrusted: axTrusted,
+            bridgeScreenRecording: screenOK,
+            remoteTokenSupported: skyLight.supportsRemoteToken,
+            spaceEnumSupported: skyLight.supportsSpaceEnumeration,
+            activeSpaceID: activeSpace,
+            displays: displays,
+            httpHost: httpHost,
+            httpPort: httpPort,
+            httpHealthy: httpHealthy
+        )
+    }
+
+    private static func readCuaVersion(cuaBin: String) async -> String {
+        await Task.detached(priority: .utility) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: cuaBin)
+            proc.arguments = ["--version"]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = FileHandle.nullDevice
+            guard (try? proc.run()) != nil else {
+                return "unknown"
+            }
+            proc.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let text = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return text.isEmpty ? "unknown" : text
+        }.value
+    }
+
+    private static func probeHTTPHealth(host: String, port: UInt16) async -> Bool {
+        guard let url = URL(string: "http://\(host):\(port)/healthz") else {
+            return false
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 0.5
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 0.5
+        cfg.timeoutIntervalForResource = 0.8
+        let session = URLSession(configuration: cfg)
+        defer { session.finishTasksAndInvalidate() }
+        do {
+            let (_, resp) = try await session.data(for: req)
+            return (resp as? HTTPURLResponse)?.statusCode == 200
+        } catch {
+            return false
+        }
+    }
+}
