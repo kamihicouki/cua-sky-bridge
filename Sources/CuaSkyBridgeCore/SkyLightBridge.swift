@@ -1,4 +1,5 @@
 import ApplicationServices
+import ColorSync
 import CoreGraphics
 import Foundation
 
@@ -156,5 +157,14 @@ public final class SkyLightBridge: @unchecked Sendable {
             return []
         }
         return spaces.map(\.uint64Value)
+    }
+
+    /// CGDirectDisplayID に対応するディスプレイ UUID 文字列を返す
+    public func displayUUIDString(for displayID: CGDirectDisplayID) -> String? {
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue(),
+              let str = CFUUIDCreateString(nil, uuid) else {
+            return nil
+        }
+        return str as String
     }
 }

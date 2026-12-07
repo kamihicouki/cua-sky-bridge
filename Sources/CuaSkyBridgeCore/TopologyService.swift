@@ -152,6 +152,7 @@ public enum TopologyService {
     }
 
     /// ウィンドウの所属ディスプレイと Space 状態から、非干渉の最短操作ルートを決定する
+    /// 仮想ディスプレイ上のウィンドウでも非アクティブ Space 判定は上書きしない。
     public static func recommendRoute(
         window: WindowCandidate,
         assignedDisplay: DisplayDescriptor?,
@@ -174,11 +175,41 @@ public enum TopologyService {
         if onActive {
             return (true, .cuaWindow)
         }
-        if assignedDisplay?.isVirtual == true {
-            return (true, .cuaWindow)
-        }
-        // 別 Space のネイティブウィンドウは RemoteToken AX または仮想ディスプレイ退避を推奨
         return (false, .offspaceAX)
+    }
+
+    /// ディスプレイ UUID と `SLSCopyManagedDisplaySpaces` の識別子を厳密対応付けする
+    /// - 優先度1: UUID 大文字小文字無視の完全一致
+    /// - 優先度2: メインディスプレイかつ `"Main"` 識別子（他ディスプレイと重複させない）
+    /// - 優先度3: 未割り当てエントリのみへフォールバック（重複割り当て禁止）
+    public static func matchSpaceInfo(
+        isMain: Bool,
+        displayUUID: String?,
+        spaceInfos: [SkyLightBridge.ManagedDisplaySpaceInfo],
+        usedIndices: inout Set<Int>
+    ) -> SkyLightBridge.ManagedDisplaySpaceInfo? {
+        if let uuid = displayUUID, !uuid.isEmpty {
+            if let idx = spaceInfos.indices.first(where: {
+                !usedIndices.contains($0) &&
+                spaceInfos[$0].displayIdentifier.caseInsensitiveCompare(uuid) == .orderedSame
+            }) {
+                usedIndices.insert(idx)
+                return spaceInfos[idx]
+            }
+        }
+        if isMain {
+            if let idx = spaceInfos.indices.first(where: {
+                !usedIndices.contains($0) && spaceInfos[$0].displayIdentifier == "Main"
+            }) {
+                usedIndices.insert(idx)
+                return spaceInfos[idx]
+            }
+        }
+        if let fallbackIdx = spaceInfos.indices.first(where: { !usedIndices.contains($0) }) {
+            usedIndices.insert(fallbackIdx)
+            return spaceInfos[fallbackIdx]
+        }
+        return nil
     }
 
     /// 実機ディスプレイ一覧を収集する（virtualDisplayIDs で agent_display を識別）
@@ -198,12 +229,51 @@ public enum TopologyService {
         let mainID = CGMainDisplayID()
         let spaceInfos = skyLight.copyManagedDisplaySpaces()
         let globalActiveSpace = skyLight.activeSpaceID()
+        var usedSpaceIndices: Set<Int> = []
 
-        var descriptors: [DisplayDescriptor] = []
+        // UUID 一致を先に解決できるよう、メイン・UUID 付きの順に整列して突合する
+        struct RawDisplay {
+            let id: CGDirectDisplayID
+            let isMain: Bool
+            let uuid: String?
+        }
+        var rawList: [RawDisplay] = []
         for i in 0..<Int(actualCount) {
             let did = ids[i]
+            rawList.append(RawDisplay(
+                id: did,
+                isMain: did == mainID,
+                uuid: skyLight.displayUUIDString(for: did)
+            ))
+        }
+
+        // 先に UUID 完全一致するディスプレイのインデックスを確保し、その後で "Main"/フォールバックを割り当てる
+        var matchedByIndex: [Int: SkyLightBridge.ManagedDisplaySpaceInfo] = [:]
+        for (idx, item) in rawList.enumerated() {
+            if let uuid = item.uuid,
+               let spIdx = spaceInfos.indices.first(where: {
+                   !usedSpaceIndices.contains($0) &&
+                   spaceInfos[$0].displayIdentifier.caseInsensitiveCompare(uuid) == .orderedSame
+               }) {
+                usedSpaceIndices.insert(spIdx)
+                matchedByIndex[idx] = spaceInfos[spIdx]
+            }
+        }
+        for (idx, item) in rawList.enumerated() where matchedByIndex[idx] == nil {
+            if let matched = matchSpaceInfo(
+                isMain: item.isMain,
+                displayUUID: item.uuid,
+                spaceInfos: spaceInfos,
+                usedIndices: &usedSpaceIndices
+            ) {
+                matchedByIndex[idx] = matched
+            }
+        }
+
+        var descriptors: [DisplayDescriptor] = []
+        for (idx, item) in rawList.enumerated() {
+            let did = item.id
             let bounds = CGDisplayBounds(did)
-            let isMain = (did == mainID)
             var scale = 1.0
             if let mode = CGDisplayCopyDisplayMode(did), bounds.width > 0 {
                 let ratio = Double(mode.pixelWidth) / Double(bounds.width)
@@ -212,21 +282,13 @@ public enum TopologyService {
                 }
             }
 
-            // Display Identifier は Main または UUID 文字列のため、まずは Main とインデックスで突合する
-            let matchedSpace: SkyLightBridge.ManagedDisplaySpaceInfo?
-            if isMain {
-                matchedSpace = spaceInfos.first(where: { $0.displayIdentifier == "Main" }) ?? spaceInfos.first
-            } else {
-                let nonMain = spaceInfos.filter { $0.displayIdentifier != "Main" }
-                matchedSpace = i < spaceInfos.count ? (nonMain.first ?? spaceInfos[i]) : nonMain.first
-            }
-
-            let curSpace = matchedSpace?.currentSpaceID ?? (isMain ? globalActiveSpace : nil)
+            let matchedSpace = matchedByIndex[idx]
+            let curSpace = matchedSpace?.currentSpaceID ?? (item.isMain ? globalActiveSpace : nil)
             let spIDs = matchedSpace?.spaceIDs ?? (curSpace.map { [$0] } ?? [])
 
             descriptors.append(DisplayDescriptor(
                 displayID: did,
-                isMain: isMain,
+                isMain: item.isMain,
                 isVirtual: virtualDisplayIDs.contains(did),
                 x: Double(bounds.origin.x),
                 y: Double(bounds.origin.y),
@@ -250,24 +312,21 @@ public enum TopologyService {
         let includeOffSpace = arguments["include_off_space"]?.boolValue ?? true
         let session = arguments["session"]?.stringValue
 
-        // 1. 仮想ディスプレイ一覧を上流から取得
         var virtualIDs: Set<UInt32> = []
         var agentDisplaysJSON: [JSONValue] = []
         if let adResp = try? await upstream.callTool(name: "agent_display", arguments: .object(["action": .string("list")])),
            let displaysArr = adResp["structuredContent"]?["displays"]?.arrayValue {
             agentDisplaysJSON = displaysArr
             for d in displaysArr {
-                if let did = d["display_id"]?.intValue {
-                    virtualIDs.insert(UInt32(did))
+                if let rawID = d["display_id"]?.intValue, let did = UInt32(exactly: rawID) {
+                    virtualIDs.insert(did)
                 }
             }
         }
 
-        // 2. ディスプレイ＆Space トポロジ構築
         let displays = collectDisplays(virtualDisplayIDs: virtualIDs, skyLight: skyLight)
         let activeSpaces = Set(displays.compactMap(\.currentSpaceID))
 
-        // 3. ウィンドウ一覧を上流 list_windows から取得
         var listArgs: [String: JSONValue] = [:]
         if let appFilter, !appFilter.isEmpty {
             listArgs["app"] = .string(appFilter)
@@ -286,7 +345,9 @@ public enum TopologyService {
         var offSpaceCount = 0
         for w in rawWindows {
             guard let widInt = w["window_id"]?.intValue,
-                  let pidInt = w["pid"]?.intValue else { continue }
+                  let wid = UInt32(exactly: widInt),
+                  let pidInt = w["pid"]?.intValue,
+                  pidInt > 0 else { continue }
             let appName = w["app_name"]?.stringValue ?? ""
             let title = w["title"]?.stringValue ?? ""
             let b = w["bounds"]
@@ -296,13 +357,16 @@ public enum TopologyService {
             let wh = b?["height"]?.doubleValue ?? 0
             let rect = CGRect(x: wx, y: wy, width: ww, height: wh)
 
-            var spIDs = (w["space_ids"]?.arrayValue ?? []).compactMap { $0.int64Value.map(UInt64.init) }
+            var spIDs = (w["space_ids"]?.arrayValue ?? []).compactMap { val -> UInt64? in
+                guard let raw = val.int64Value, raw >= 0 else { return nil }
+                return UInt64(raw)
+            }
             if spIDs.isEmpty {
-                spIDs = skyLight.spaceIDs(forWindowID: CGWindowID(widInt))
+                spIDs = skyLight.spaceIDs(forWindowID: CGWindowID(wid))
             }
 
             let candidate = WindowCandidate(
-                windowID: UInt32(widInt),
+                windowID: wid,
                 pid: pidInt,
                 appName: appName,
                 title: title,
@@ -329,7 +393,7 @@ public enum TopologyService {
             }
 
             enrichedWindows.append(.object([
-                "window_id": .int(Int64(widInt)),
+                "window_id": .int(Int64(wid)),
                 "pid": .int(Int64(pidInt)),
                 "app_name": .string(appName),
                 "title": .string(title),

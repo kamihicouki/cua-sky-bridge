@@ -1,5 +1,9 @@
+import CoreGraphics
+import Darwin
 import Foundation
+import ImageIO
 import Testing
+import UniformTypeIdentifiers
 @testable import CuaSkyBridgeCore
 
 @Suite("MCP多重化・認証HTTPブリッジ結合テスト")
@@ -226,5 +230,223 @@ struct MultiplexerAndHTTPTests {
         #expect((delHttpResp as? HTTPURLResponse)?.statusCode == 204)
 
         await server.stop()
+    }
+
+    @Test("24本のアイドルTCP接続が張られていてもhealthzがタイムアウトせず応答する")
+    func idleTCPConnectionsDoNotStarveHTTPServer() async throws {
+        let scriptURL = try Self.makeMockUpstreamScript()
+        defer { try? FileManager.default.removeItem(at: scriptURL.deletingLastPathComponent()) }
+
+        let token = "test_token_value_1234567890_ABCDEFGHIJ"
+        let server = HTTPBridgeServer(
+            host: "127.0.0.1",
+            port: 0,
+            bearerToken: token,
+            cuaBin: "/usr/bin/python3",
+            cuaArgs: [scriptURL.path]
+        )
+        try server.start()
+        let port = server.boundPort
+
+        // 28本のソケットを接続して1バイトも送らず保持する
+        var sockets: [Int32] = []
+        for _ in 0..<28 {
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+            let rc = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if rc == 0 {
+                sockets.append(fd)
+            } else {
+                Darwin.close(fd)
+            }
+        }
+        defer {
+            for fd in sockets { Darwin.close(fd) }
+        }
+        #expect(sockets.count == 28)
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 2.0
+        let session = URLSession(configuration: cfg)
+        let (_, resp) = try await session.data(from: URL(string: "http://127.0.0.1:\(port)/healthz")!)
+        #expect((resp as? HTTPURLResponse)?.statusCode == 200)
+
+        await server.stop()
+    }
+
+    @Test("不正なdisplay_id(-1)でもクラッシュせずエラー応答になり、フォールバック画像もJPEGと座標メタデータを返す")
+    func displayCaptureSafetyAndFallbackConversion() async throws {
+        // 16x16 の PNG 画像を返すモック上流
+        actor MockCaptureUpstream: UpstreamCaller {
+            let pngBase64: String
+            init() {
+                let cs = CGColorSpaceCreateDeviceRGB()
+                let ctx = CGContext(
+                    data: nil, width: 16, height: 16, bitsPerComponent: 8,
+                    bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                )!
+                ctx.setFillColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1.0)
+                ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+                let img = ctx.makeImage()!
+                let mdata = NSMutableData()
+                let dest = CGImageDestinationCreateWithData(mdata, UTType.png.identifier as CFString, 1, nil)!
+                CGImageDestinationAddImage(dest, img, nil)
+                CGImageDestinationFinalize(dest)
+                self.pngBase64 = (mdata as Data).base64EncodedString()
+            }
+
+            func callTool(name: String, arguments: JSONValue) async throws -> JSONValue {
+                if name == "agent_display" {
+                    return JSONRPC.toolResult(text: "0", structuredContent: .object(["displays": .array([])]))
+                }
+                if name == "get_desktop_state" {
+                    return JSONRPC.toolResult(
+                        text: "ok",
+                        extraContent: [.object(["type": .string("image"), "data": .string(pngBase64), "mimeType": .string("image/png")])]
+                    )
+                }
+                return JSONRPC.toolResult(text: "ok")
+            }
+        }
+
+        let mock = MockCaptureUpstream()
+
+        // 負数の display_id でもトラップせず invalid_arguments エラーになること
+        let badResp = await DisplayCaptureService.execute(
+            arguments: .object(["display_id": .int(-1)]),
+            upstream: mock
+        )
+        #expect(badResp["isError"]?.boolValue == true)
+        #expect(badResp["structuredContent"]?["code"]?.stringValue == "invalid_arguments")
+
+        // メインディスプレイキャプチャで JPEG 指定＋メタデータ返却を確認（権限あり/なし両方で保証される）
+        let okResp = await DisplayCaptureService.execute(
+            arguments: .object(["display_id": .string("primary"), "format": .string("jpeg"), "quality": .int(75)]),
+            upstream: mock
+        )
+        #expect(okResp["isError"]?.boolValue != true)
+        #expect(okResp["structuredContent"]?["format"]?.stringValue == "jpeg")
+        #expect(okResp["structuredContent"]?["points_per_pixel_x"]?.doubleValue != nil)
+        let imgBlock = okResp["content"]?.arrayValue?.first(where: { $0["type"]?.stringValue == "image" })
+        #expect(imgBlock?["mimeType"]?.stringValue == "image/jpeg")
+        if let b64 = imgBlock?["data"]?.stringValue, let raw = Data(base64Encoded: b64) {
+            // JPEG SOI マジックバイト 0xFF 0xD8
+            #expect(raw.count > 2 && raw[0] == 0xFF && raw[1] == 0xD8)
+        }
+    }
+
+    @Test("WorkspaceSessionServiceのセッション間同期・PID所有者照合・再起動失効が正しく動作する")
+    func workspaceCrossSessionSyncOwnershipAndBootExpiration() async throws {
+        actor MockWorkspaceUpstream: UpstreamCaller {
+            var currentX: Double = 100
+            var currentY: Double = 120
+            var currentW: Double = 900
+            var currentH: Double = 700
+            var activePID: Int = 4242
+            var movedFrames: [(pid: Int, x: Double, y: Double)] = []
+
+            func setOwner(pid: Int) { activePID = pid }
+
+            func callTool(name: String, arguments: JSONValue) async throws -> JSONValue {
+                switch name {
+                case "set_config":
+                    return JSONRPC.toolResult(text: "ok")
+                case "agent_display":
+                    return JSONRPC.toolResult(
+                        text: "1",
+                        structuredContent: .object([
+                            "displays": .array([
+                                .object(["display_id": .int(99), "x": .double(2000), "y": .double(0), "width": .double(1920), "height": .double(1080)])
+                            ])
+                        ])
+                    )
+                case "list_windows":
+                    let reqPID = arguments["pid"]?.intValue ?? 0
+                    guard reqPID == activePID else {
+                        return JSONRPC.toolResult(text: "0", structuredContent: .object(["windows": .array([])]))
+                    }
+                    return JSONRPC.toolResult(
+                        text: "1",
+                        structuredContent: .object([
+                            "windows": .array([
+                                .object([
+                                    "window_id": .int(555),
+                                    "pid": .int(Int64(activePID)),
+                                    "bounds": .object(["x": .double(currentX), "y": .double(currentY), "width": .double(currentW), "height": .double(currentH)])
+                                ])
+                            ])
+                        ])
+                    )
+                case "set_window_frame":
+                    let pid = arguments["pid"]?.intValue ?? 0
+                    let x = arguments["x"]?.doubleValue ?? 0
+                    let y = arguments["y"]?.doubleValue ?? 0
+                    currentX = x
+                    currentY = y
+                    movedFrames.append((pid: pid, x: x, y: y))
+                    return JSONRPC.toolResult(text: "moved")
+                default:
+                    return JSONRPC.toolResult(text: "ok")
+                }
+            }
+        }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cua-sky-ws-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let stateFile = dir.appendingPathComponent("staged.json")
+
+        let upstream = MockWorkspaceUpstream()
+        let sessionA = WorkspaceSessionService(stateFileURL: stateFile, currentBootTimeSec: 1000)
+        let sessionB = WorkspaceSessionService(stateFileURL: stateFile, currentBootTimeSec: 1000)
+        let afterReboot = WorkspaceSessionService(stateFileURL: stateFile, currentBootTimeSec: 2000)
+
+        // 1. セッション A で退避
+        let stageResp = await sessionA.execute(
+            arguments: .object(["action": .string("stage_window"), "pid": .int(4242), "window_id": .int(555)]),
+            upstream: upstream
+        )
+        #expect(stageResp["isError"]?.boolValue != true)
+        #expect(await upstream.currentX == 2040)
+
+        // 2. 別PID での復元は拒否され、状態も壊されない
+        await upstream.setOwner(pid: 9999)
+        let mismatchResp = await sessionB.execute(
+            arguments: .object(["action": .string("restore_window"), "pid": .int(9999), "window_id": .int(555)]),
+            upstream: upstream
+        )
+        #expect(mismatchResp["isError"]?.boolValue == true)
+        #expect(mismatchResp["structuredContent"]?["code"]?.stringValue == "window_owner_mismatch")
+
+        // 3. 正しい PID なら別セッション B からも確実に元座標へ復元できる
+        await upstream.setOwner(pid: 4242)
+        let restoreResp = await sessionB.execute(
+            arguments: .object(["action": .string("restore_window"), "pid": .int(4242), "window_id": .int(555)]),
+            upstream: upstream
+        )
+        #expect(restoreResp["isError"]?.boolValue != true)
+        #expect(restoreResp["structuredContent"]?["already_restored"]?.boolValue == false)
+        #expect(await upstream.currentX == 100)
+        #expect(await upstream.currentY == 120)
+
+        // 4. 再退避後、OS再起動（bootTimeSec 変化）時は古い記録が失効する
+        _ = await sessionA.execute(
+            arguments: .object(["action": .string("stage_window"), "pid": .int(4242), "window_id": .int(555)]),
+            upstream: upstream
+        )
+        let rebootResp = await afterReboot.execute(
+            arguments: .object(["action": .string("restore_window"), "pid": .int(4242), "window_id": .int(555)]),
+            upstream: upstream
+        )
+        #expect(rebootResp["structuredContent"]?["already_restored"]?.boolValue == true)
     }
 }

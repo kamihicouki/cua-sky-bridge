@@ -4,6 +4,7 @@ import Foundation
 
 /// 別 Space のネイティブウィンドウを Space 切替ゼロで検査・操作する AX サービス
 public actor OffSpaceAXService {
+    public static let shared = OffSpaceAXService()
     private struct SnapshotEntry: Sendable {
         let element: AXUIElement
         let role: String
@@ -50,16 +51,17 @@ public actor OffSpaceAXService {
             )
         }
 
-        guard let pidInt = arguments["pid"]?.intValue, pidInt > 0,
-              let widInt = arguments["window_id"]?.intValue, widInt > 0 else {
+        guard let pidInt = arguments["pid"]?.intValue,
+              let pid = Int32(exactly: pidInt), pid > 0,
+              let widInt = arguments["window_id"]?.intValue,
+              let widRaw = UInt32(exactly: widInt), widRaw > 0 else {
             return JSONRPC.toolResult(
                 text: "Missing or invalid 'pid' and 'window_id'.",
                 structuredContent: .object(["code": .string("invalid_arguments")]),
                 isError: true
             )
         }
-        let pid = Int32(pidInt)
-        let windowID = CGWindowID(widInt)
+        let windowID = CGWindowID(widRaw)
 
         switch action {
         case "inspect":

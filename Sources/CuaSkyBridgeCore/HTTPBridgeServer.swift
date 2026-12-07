@@ -70,6 +70,8 @@ public enum BearerAuth {
 }
 
 /// セッション管理付き Streamable HTTP + Bearer 認証 MCP サーバー
+/// ブロッキングソケットの recv/send は専用の concurrent DispatchQueue で実行し、
+/// Swift Concurrency の協調スレッドプールを占有しない設計にしている。
 public final class HTTPBridgeServer: @unchecked Sendable {
     private struct SessionEntry {
         let multiplexer: BridgeMultiplexer
@@ -82,10 +84,21 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         private let cuaArgs: [String]
         private let maxSessions: Int
         private let idleTTL: TimeInterval
+        private let offSpaceAX: OffSpaceAXService
+        private let workspace: WorkspaceSessionService
 
-        init(cuaBin: String, cuaArgs: [String], maxSessions: Int = 16, idleTTL: TimeInterval = 600) {
+        init(
+            cuaBin: String,
+            cuaArgs: [String],
+            offSpaceAX: OffSpaceAXService = .shared,
+            workspace: WorkspaceSessionService = .shared,
+            maxSessions: Int = 16,
+            idleTTL: TimeInterval = 600
+        ) {
             self.cuaBin = cuaBin
             self.cuaArgs = cuaArgs
+            self.offSpaceAX = offSpaceAX
+            self.workspace = workspace
             self.maxSessions = maxSessions
             self.idleTTL = idleTTL
         }
@@ -99,7 +112,11 @@ public final class HTTPBridgeServer: @unchecked Sendable {
             }
             let sid = UUID().uuidString.lowercased()
             let upstream = UpstreamProcessSession(executablePath: cuaBin, arguments: cuaArgs)
-            let mux = BridgeMultiplexer(upstream: upstream)
+            let mux = BridgeMultiplexer(
+                upstream: upstream,
+                offSpaceAX: offSpaceAX,
+                workspace: workspace
+            )
             sessions[sid] = SessionEntry(multiplexer: mux, lastUsed: Date())
             return (sid, mux)
         }
@@ -146,6 +163,11 @@ public final class HTTPBridgeServer: @unchecked Sendable {
 
     private var listenFD: Int32 = -1
     private var acceptQueue: DispatchQueue?
+    private let connectionQueue = DispatchQueue(
+        label: "io.github.kamihicouki.cua-sky-bridge.conn",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
     private let stateLock = NSLock()
     private var isStopped = false
     public private(set) var boundPort: UInt16 = 0
@@ -156,12 +178,19 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         bearerToken: String,
         cuaBin: String,
         cuaArgs: [String] = ["mcp"],
+        offSpaceAX: OffSpaceAXService = .shared,
+        workspace: WorkspaceSessionService = .shared,
         maxBodyBytes: Int = 16 * 1024 * 1024
     ) {
         self.host = host
         self.requestedPort = port
         self.expectedAuthHeader = "Bearer \(bearerToken)"
-        self.store = SessionStore(cuaBin: cuaBin, cuaArgs: cuaArgs)
+        self.store = SessionStore(
+            cuaBin: cuaBin,
+            cuaArgs: cuaArgs,
+            offSpaceAX: offSpaceAX,
+            workspace: workspace
+        )
         self.maxBodyBytes = maxBodyBytes
     }
 
@@ -239,9 +268,7 @@ public final class HTTPBridgeServer: @unchecked Sendable {
     }
 
     private func shouldStop() -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return isStopped
+        stateLock.withLock { isStopped }
     }
 
     private func acceptLoop(listenFD: Int32) {
@@ -262,13 +289,14 @@ public final class HTTPBridgeServer: @unchecked Sendable {
             var noSigPipe: Int32 = 1
             Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
-            Task.detached(priority: .userInitiated) { [weak self] in
-                await self?.handleConnection(fd: clientFD)
+            // ブロッキングソケットI/Oは GCD の concurrent queue 上で処理し、Swift Concurrency 協調スレッドプールを占有しない
+            connectionQueue.async { [weak self] in
+                self?.handleConnectionSync(fd: clientFD)
             }
         }
     }
 
-    private struct ParsedRequest {
+    private struct ParsedRequest: Sendable {
         let method: String
         let path: String
         let headers: [(name: String, value: String)]
@@ -276,7 +304,7 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         let wantsClose: Bool
     }
 
-    private func handleConnection(fd: Int32) async {
+    private func handleConnectionSync(fd: Int32) {
         defer { Darwin.close(fd) }
 
         var tv = timeval(tv_sec: 30, tv_usec: 0)
@@ -292,7 +320,7 @@ public final class HTTPBridgeServer: @unchecked Sendable {
                 _ = writeHTTPResponse(fd: fd, status: status, reason: reasonPhrase(status), headers: [("Connection", "close")], body: payload)
                 return
             case .request(let req):
-                let resp = await routeRequest(req)
+                let resp = routeRequestBlocking(req)
                 var outHeaders = resp.headers
                 if req.wantsClose {
                     outHeaders.append(("Connection", "close"))
@@ -311,6 +339,79 @@ public final class HTTPBridgeServer: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    private final class ResponseBox: @unchecked Sendable {
+        var value: RoutedResponse?
+    }
+
+    private func routeRequestBlocking(_ req: ParsedRequest) -> RoutedResponse {
+        // 認証・ヘルスチェック・メソッド検証など同期で完結する経路は Task 起動すら省略して高速応答する
+        if let fastResp = fastRouteResponse(req) {
+            return fastResp
+        }
+
+        let sem = DispatchSemaphore(value: 0)
+        let box = ResponseBox()
+        Task.detached(priority: .userInitiated) {
+            box.value = await self.routeRequest(req)
+            sem.signal()
+        }
+        sem.wait()
+        return box.value ?? RoutedResponse(
+            status: 500,
+            headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
+            body: Data(#"{"error":"internal_error"}"#.utf8)
+        )
+    }
+
+    private func fastRouteResponse(_ req: ParsedRequest) -> RoutedResponse? {
+        if req.path == "/healthz" && req.method == "GET" {
+            return RoutedResponse(
+                status: 200,
+                headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
+                body: Data("{\"status\":\"ok\"}\n".utf8)
+            )
+        }
+        if req.path != "/mcp" {
+            return RoutedResponse(
+                status: 404,
+                headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
+                body: Data(#"{"error":"not_found"}"#.utf8)
+            )
+        }
+        if req.headers.contains(where: { $0.name.lowercased() == "origin" }) {
+            return RoutedResponse(
+                status: 403,
+                headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
+                body: Data(#"{"error":"origin_not_allowed"}"#.utf8)
+            )
+        }
+        let authHeaders = req.headers.filter { $0.name.lowercased() == "authorization" }
+        guard authHeaders.count == 1,
+              BearerAuth.constantTimeEquals(authHeaders[0].value, expectedAuthHeader) else {
+            return RoutedResponse(
+                status: 401,
+                headers: [
+                    ("Content-Type", "application/json"),
+                    ("Cache-Control", "no-store"),
+                    ("WWW-Authenticate", #"Bearer realm="cua-mcp""#),
+                ],
+                body: Data(#"{"error":"unauthorized"}"#.utf8)
+            )
+        }
+        if req.method == "GET" || (req.method != "POST" && req.method != "DELETE") {
+            return RoutedResponse(
+                status: 405,
+                headers: [
+                    ("Content-Type", "application/json"),
+                    ("Allow", "POST, DELETE"),
+                    ("Cache-Control", "no-store"),
+                ],
+                body: Data(#"{"error":"method_not_allowed"}"#.utf8)
+            )
+        }
+        return nil
     }
 
     private enum ReadOutcome {
@@ -418,65 +519,14 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         ))
     }
 
-    private struct RoutedResponse {
+    private struct RoutedResponse: Sendable {
         let status: Int
         let headers: [(String, String)]
         let body: Data
     }
 
     private func routeRequest(_ req: ParsedRequest) async -> RoutedResponse {
-        if req.path == "/healthz" && req.method == "GET" {
-            return RoutedResponse(
-                status: 200,
-                headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
-                body: Data("{\"status\":\"ok\"}\n".utf8)
-            )
-        }
-
-        if req.path != "/mcp" {
-            return RoutedResponse(
-                status: 404,
-                headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
-                body: Data(#"{"error":"not_found"}"#.utf8)
-            )
-        }
-
-        // ブラウザのクロスオリジン呼び出しは常に拒否する
-        if req.headers.contains(where: { $0.name.lowercased() == "origin" }) {
-            return RoutedResponse(
-                status: 403,
-                headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
-                body: Data(#"{"error":"origin_not_allowed"}"#.utf8)
-            )
-        }
-
-        let authHeaders = req.headers.filter { $0.name.lowercased() == "authorization" }
-        guard authHeaders.count == 1,
-              BearerAuth.constantTimeEquals(authHeaders[0].value, expectedAuthHeader) else {
-            return RoutedResponse(
-                status: 401,
-                headers: [
-                    ("Content-Type", "application/json"),
-                    ("Cache-Control", "no-store"),
-                    ("WWW-Authenticate", #"Bearer realm="cua-mcp""#),
-                ],
-                body: Data(#"{"error":"unauthorized"}"#.utf8)
-            )
-        }
-
         let sessionHeader = req.headers.first { $0.name.lowercased() == "mcp-session-id" }?.value
-
-        if req.method == "GET" {
-            return RoutedResponse(
-                status: 405,
-                headers: [
-                    ("Content-Type", "application/json"),
-                    ("Allow", "POST, DELETE"),
-                    ("Cache-Control", "no-store"),
-                ],
-                body: Data(#"{"error":"method_not_allowed"}"#.utf8)
-            )
-        }
 
         if req.method == "DELETE" {
             if let sid = sessionHeader {
@@ -486,14 +536,6 @@ public final class HTTPBridgeServer: @unchecked Sendable {
                 status: 204,
                 headers: [("Cache-Control", "no-store")],
                 body: Data()
-            )
-        }
-
-        if req.method != "POST" {
-            return RoutedResponse(
-                status: 405,
-                headers: [("Content-Type", "application/json"), ("Allow", "POST, DELETE")],
-                body: Data(#"{"error":"method_not_allowed"}"#.utf8)
             )
         }
 
@@ -528,7 +570,6 @@ public final class HTTPBridgeServer: @unchecked Sendable {
             activeSessionID = sid
             mux = existing
         } else {
-            // セッションID無しの単発呼び出し互換モード
             let created = await store.createSession()
             activeSessionID = created.id
             mux = created.multiplexer

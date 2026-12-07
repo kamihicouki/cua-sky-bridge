@@ -143,8 +143,8 @@ public actor BridgeMultiplexer {
 
     public init(
         upstream: UpstreamProcessSession,
-        offSpaceAX: OffSpaceAXService = OffSpaceAXService(),
-        workspace: WorkspaceSessionService = WorkspaceSessionService()
+        offSpaceAX: OffSpaceAXService = .shared,
+        workspace: WorkspaceSessionService = .shared
     ) {
         self.upstream = upstream
         self.offSpaceAX = offSpaceAX

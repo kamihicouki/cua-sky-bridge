@@ -1,9 +1,14 @@
 import ApplicationServices
 import CoreGraphics
+import Darwin
 import Foundation
 
 /// 仮想ディスプレイ（agent_display）作業領域の冪等管理サービス
+/// セッション間や再起動時の整合性を保つため、状態ファイルをファイルロック付きで同期し、
+/// システム起動時刻（kern.boottime）と PID を照合して誤復元を防ぐ。
 public actor WorkspaceSessionService {
+    public static let shared = WorkspaceSessionService()
+
     public struct WindowFrame: Codable, Sendable, Equatable {
         public let pid: Int
         public let windowID: UInt32
@@ -11,23 +16,47 @@ public actor WorkspaceSessionService {
         public let y: Double
         public let width: Double
         public let height: Double
+        public let bootTimeSec: Int64?
+
+        public init(
+            pid: Int,
+            windowID: UInt32,
+            x: Double,
+            y: Double,
+            width: Double,
+            height: Double,
+            bootTimeSec: Int64?
+        ) {
+            self.pid = pid
+            self.windowID = windowID
+            self.x = x
+            self.y = y
+            self.width = width
+            self.height = height
+            self.bootTimeSec = bootTimeSec
+        }
 
         public func toJSON() -> JSONValue {
-            .object([
+            var obj: [String: JSONValue] = [
                 "pid": .int(Int64(pid)),
                 "window_id": .int(Int64(windowID)),
                 "x": .double(x),
                 "y": .double(y),
                 "width": .double(width),
                 "height": .double(height),
-            ])
+            ]
+            if let bootTimeSec {
+                obj["boot_time_sec"] = .int(bootTimeSec)
+            }
+            return .object(obj)
         }
     }
 
-    private var stagedOriginalFrames: [UInt32: WindowFrame] = [:]
     private let stateFileURL: URL
+    private let lockFileURL: URL
+    private let currentBootTimeSec: Int64
 
-    public init(stateFileURL: URL? = nil) {
+    public init(stateFileURL: URL? = nil, currentBootTimeSec: Int64? = nil) {
         if let stateFileURL {
             self.stateFileURL = stateFileURL
         } else {
@@ -35,16 +64,8 @@ public actor WorkspaceSessionService {
                 .appendingPathComponent(".cache/cua-sky-bridge", isDirectory: true)
             self.stateFileURL = cacheRoot.appendingPathComponent("staged_windows.json")
         }
-        if let data = try? Data(contentsOf: self.stateFileURL),
-           let decoded = try? JSONDecoder().decode([String: WindowFrame].self, from: data) {
-            var restored: [UInt32: WindowFrame] = [:]
-            for (k, v) in decoded {
-                if let wid = UInt32(k) {
-                    restored[wid] = v
-                }
-            }
-            self.stagedOriginalFrames = restored
-        }
+        self.lockFileURL = self.stateFileURL.appendingPathExtension("lock")
+        self.currentBootTimeSec = currentBootTimeSec ?? Self.readSystemBootTimeSec()
     }
 
     public func execute(arguments: JSONValue, upstream: UpstreamCaller) async -> JSONValue {
@@ -114,14 +135,14 @@ public actor WorkspaceSessionService {
 
     private func handleStageWindow(arguments: JSONValue, session: String?, upstream: UpstreamCaller) async -> JSONValue {
         guard let pid = arguments["pid"]?.intValue, pid > 0,
-              let widInt = arguments["window_id"]?.intValue, widInt > 0 else {
+              let widInt = arguments["window_id"]?.intValue,
+              let wid = UInt32(exactly: widInt), wid > 0 else {
             return JSONRPC.toolResult(
-                text: "Missing required 'pid' and 'window_id'.",
+                text: "Missing or invalid 'pid' and 'window_id'.",
                 structuredContent: .object(["code": .string("invalid_arguments")]),
                 isError: true
             )
         }
-        let wid = UInt32(widInt)
 
         do {
             let display = try await ensureVirtualDisplay(
@@ -152,9 +173,12 @@ public actor WorkspaceSessionService {
                 )
             }
 
-            if stagedOriginalFrames[wid] == nil {
-                stagedOriginalFrames[wid] = current
-                persistState()
+            // 現在の起動世代の記録だけ残しつつ、既存の同一ウィンドウ記録があれば上書きしない（別PIDなら新しい対象として更新）
+            withLockedFrames { frames in
+                if let existing = frames[wid], existing.pid == pid {
+                    return
+                }
+                frames[wid] = current
             }
 
             let targetW = max(320.0, min(current.width, display.width - 80.0))
@@ -203,18 +227,21 @@ public actor WorkspaceSessionService {
 
     private func handleRestoreWindow(arguments: JSONValue, session: String?, upstream: UpstreamCaller) async -> JSONValue {
         guard let pid = arguments["pid"]?.intValue, pid > 0,
-              let widInt = arguments["window_id"]?.intValue, widInt > 0 else {
+              let widInt = arguments["window_id"]?.intValue,
+              let wid = UInt32(exactly: widInt), wid > 0 else {
             return JSONRPC.toolResult(
-                text: "Missing required 'pid' and 'window_id'.",
+                text: "Missing or invalid 'pid' and 'window_id'.",
                 structuredContent: .object(["code": .string("invalid_arguments")]),
                 isError: true
             )
         }
-        let wid = UInt32(widInt)
 
-        guard let original = stagedOriginalFrames[wid] else {
+        // ディスクから最新状態を同期読み込み（古い起動世代は自動失効済み）
+        let saved = withLockedFrames { $0[wid] }
+
+        guard let original = saved else {
             return JSONRPC.toolResult(
-                text: "No saved original frame for window_id=\(wid); nothing to restore (idempotent).",
+                text: "No valid saved original frame for window_id=\(wid); nothing to restore (idempotent).",
                 structuredContent: .object([
                     "already_restored": .bool(true),
                     "window_id": .int(Int64(wid)),
@@ -222,25 +249,56 @@ public actor WorkspaceSessionService {
             )
         }
 
-        var frameArgs: [String: JSONValue] = [
-            "pid": .int(Int64(pid)),
-            "window_id": .int(Int64(wid)),
-            "x": .double(original.x),
-            "y": .double(original.y),
-            "width": .double(original.width),
-            "height": .double(original.height),
-        ]
-        if let session, !session.isEmpty {
-            frameArgs["session"] = .string(session)
+        // 所有者 PID の厳密一致を確認（window ID 再利用による別アプリ誤操作を防止）
+        guard original.pid == pid else {
+            return JSONRPC.toolResult(
+                text: "Safety refusal: saved frame for window_id=\(wid) belongs to pid=\(original.pid), not requested pid=\(pid).",
+                structuredContent: .object([
+                    "code": .string("window_owner_mismatch"),
+                    "window_id": .int(Int64(wid)),
+                    "saved_pid": .int(Int64(original.pid)),
+                    "requested_pid": .int(Int64(pid)),
+                ]),
+                isError: true
+            )
         }
 
+        // 実機上のウィンドウ一覧でも該当 (pid, window_id) が現在存在することを確認
         do {
+            guard try await fetchWindowFrame(pid: pid, windowID: wid, session: session, upstream: upstream) != nil else {
+                return JSONRPC.toolResult(
+                    text: "Window pid=\(pid), window_id=\(wid) is no longer open; cannot restore.",
+                    structuredContent: .object([
+                        "code": .string("window_not_found"),
+                        "window_id": .int(Int64(wid)),
+                        "pid": .int(Int64(pid)),
+                    ]),
+                    isError: true
+                )
+            }
+
+            var frameArgs: [String: JSONValue] = [
+                "pid": .int(Int64(original.pid)),
+                "window_id": .int(Int64(wid)),
+                "x": .double(original.x),
+                "y": .double(original.y),
+                "width": .double(original.width),
+                "height": .double(original.height),
+            ]
+            if let session, !session.isEmpty {
+                frameArgs["session"] = .string(session)
+            }
+
             let moveResp = try await upstream.callTool(name: "set_window_frame", arguments: .object(frameArgs))
             if moveResp["isError"]?.boolValue == true {
                 return moveResp
             }
-            stagedOriginalFrames.removeValue(forKey: wid)
-            persistState()
+
+            withLockedFrames { frames in
+                if frames[wid]?.pid == pid {
+                    frames.removeValue(forKey: wid)
+                }
+            }
             return JSONRPC.toolResult(
                 text: "Restored window \(wid) to (\(Int(original.x)), \(Int(original.y)), \(Int(original.width))x\(Int(original.height))).",
                 structuredContent: .object([
@@ -266,7 +324,9 @@ public actor WorkspaceSessionService {
         let displays = adResp?["structuredContent"]?["displays"] ?? .array([])
         let cfgResp = try? await upstream.callTool(name: "get_config", arguments: .object([:]))
         let cfg = cfgResp?["structuredContent"] ?? .null
-        let stagedArr = stagedOriginalFrames.values.sorted(by: { $0.windowID < $1.windowID }).map { $0.toJSON() }
+
+        let currentFrames = withLockedFrames { $0 }
+        let stagedArr = currentFrames.values.sorted(by: { $0.windowID < $1.windowID }).map { $0.toJSON() }
 
         let bridgeAX = AXIsProcessTrusted()
         let bridgeScreen = CGPreflightScreenCaptureAccess()
@@ -346,9 +406,10 @@ public actor WorkspaceSessionService {
     }
 
     private func parseVirtualDisplay(_ v: JSONValue) -> VirtualDisplayInfo? {
-        guard let did = v["display_id"]?.intValue else { return nil }
+        guard let rawID = v["display_id"]?.intValue,
+              let did = UInt32(exactly: rawID) else { return nil }
         return VirtualDisplayInfo(
-            displayID: UInt32(did),
+            displayID: did,
             x: v["x"]?.doubleValue ?? 0,
             y: v["y"]?.doubleValue ?? 0,
             width: v["width"]?.doubleValue ?? 1920,
@@ -369,7 +430,8 @@ public actor WorkspaceSessionService {
         let resp = try await upstream.callTool(name: "list_windows", arguments: .object(args))
         guard let wins = resp["structuredContent"]?["windows"]?.arrayValue else { return nil }
         for w in wins {
-            if w["window_id"]?.intValue == Int(windowID),
+            if let rawWID = w["window_id"]?.intValue,
+               UInt32(exactly: rawWID) == windowID,
                let b = w["bounds"] {
                 return WindowFrame(
                     pid: pid,
@@ -377,21 +439,75 @@ public actor WorkspaceSessionService {
                     x: b["x"]?.doubleValue ?? 0,
                     y: b["y"]?.doubleValue ?? 0,
                     width: b["width"]?.doubleValue ?? 800,
-                    height: b["height"]?.doubleValue ?? 600
+                    height: b["height"]?.doubleValue ?? 600,
+                    bootTimeSec: currentBootTimeSec
                 )
             }
         }
         return nil
     }
 
-    private func persistState() {
-        var dict: [String: WindowFrame] = [:]
-        for (k, v) in stagedOriginalFrames {
-            dict[String(k)] = v
-        }
-        guard let data = try? JSONEncoder().encode(dict) else { return }
+    /// 排他 flock 付きで永続ファイルを読み込み・変換・書き戻しする
+    private func withLockedFrames<T>(_ body: (inout [UInt32: WindowFrame]) -> T) -> T {
         let dir = stateFileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? data.write(to: stateFileURL, options: .atomic)
+
+        let lockFD = Darwin.open(lockFileURL.path, O_CREAT | O_RDWR, 0o600)
+        if lockFD >= 0 {
+            var lock = Darwin.flock()
+            lock.l_type = Int16(F_WRLCK)
+            lock.l_whence = Int16(SEEK_SET)
+            lock.l_start = 0
+            lock.l_len = 0
+            _ = fcntl(lockFD, F_SETLKW, &lock)
+        }
+        defer {
+            if lockFD >= 0 {
+                var unlock = Darwin.flock()
+                unlock.l_type = Int16(F_UNLCK)
+                unlock.l_whence = Int16(SEEK_SET)
+                unlock.l_start = 0
+                unlock.l_len = 0
+                _ = fcntl(lockFD, F_SETLKW, &unlock)
+                Darwin.close(lockFD)
+            }
+        }
+
+        var frames: [UInt32: WindowFrame] = [:]
+        var prunedStale = false
+        if let data = try? Data(contentsOf: stateFileURL),
+           let decoded = try? JSONDecoder().decode([String: WindowFrame].self, from: data) {
+            for (k, v) in decoded {
+                guard let wid = UInt32(k) else { continue }
+                // システム再起動前の古いレコードや bootTimeSec 欠落レコードは失効させる
+                if let bt = v.bootTimeSec, bt == currentBootTimeSec {
+                    frames[wid] = v
+                } else {
+                    prunedStale = true
+                }
+            }
+        }
+
+        let before = frames
+        let result = body(&frames)
+        if prunedStale || frames != before {
+            var dict: [String: WindowFrame] = [:]
+            for (k, v) in frames {
+                dict[String(k)] = v
+            }
+            if let data = try? JSONEncoder().encode(dict) {
+                try? data.write(to: stateFileURL, options: .atomic)
+            }
+        }
+        return result
+    }
+
+    public static func readSystemBootTimeSec() -> Int64 {
+        var bt = timeval()
+        var size = MemoryLayout<timeval>.size
+        if sysctlbyname("kern.boottime", &bt, &size, nil, 0) == 0 {
+            return Int64(bt.tv_sec)
+        }
+        return 0
     }
 }

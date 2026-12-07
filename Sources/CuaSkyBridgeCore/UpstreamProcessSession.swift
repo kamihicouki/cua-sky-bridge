@@ -21,12 +21,17 @@ public enum UpstreamError: Error, CustomStringConvertible, Sendable {
 }
 
 /// 上流の `cua-driver mcp` 子プロセスとの stdio JSON-RPC 通信を管理・多重化する Actor
+/// パイプからのブロッキング読み取りは専用 DispatchQueue 上で行い、協調スレッドプールを占有しない。
 public actor UpstreamProcessSession: UpstreamCaller {
     private let executablePath: String
     private let arguments: [String]
     private var process: Process?
     private var stdinHandle: FileHandle?
     private var readTask: Task<Void, Never>?
+    private let readerQueue = DispatchQueue(
+        label: "io.github.kamihicouki.cua-sky-bridge.upstream-reader",
+        qos: .userInitiated
+    )
 
     private var internalCounter: UInt64 = 0
     private var pendingRequests: [String: CheckedContinuation<JSONValue, Error>] = [:]
@@ -63,7 +68,10 @@ public actor UpstreamProcessSession: UpstreamCaller {
         self.stdinHandle = inPipe.fileHandleForWriting
 
         let outHandle = outPipe.fileHandleForReading
-        self.readTask = Task.detached(priority: .userInitiated) { [weak self] in
+        let (stream, continuation) = AsyncStream<Data>.makeStream()
+
+        // ブロッキング availableData は専用シリアルキューで読み、順序を保って AsyncStream へ送出する
+        readerQueue.async {
             var buffer = Data()
             while true {
                 let chunk = outHandle.availableData
@@ -76,12 +84,20 @@ public actor UpstreamProcessSession: UpstreamCaller {
                     buffer.removeSubrange(0...nlIndex)
                     let trimmed = lineData.filter { $0 != 0x0D }
                     if !trimmed.isEmpty {
-                        await self?.handleIncomingLine(Data(trimmed))
+                        continuation.yield(Data(trimmed))
                     }
                 }
             }
-            if !buffer.isEmpty {
-                await self?.handleIncomingLine(buffer)
+            let remaining = Data(buffer.filter { $0 != 0x0D })
+            if !remaining.isEmpty {
+                continuation.yield(remaining)
+            }
+            continuation.finish()
+        }
+
+        self.readTask = Task { [weak self] in
+            for await line in stream {
+                await self?.handleIncomingLine(line)
             }
             await self?.handleEOF()
         }

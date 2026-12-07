@@ -6,12 +6,6 @@ import UniformTypeIdentifiers
 
 /// 任意スクリーン（メイン・サブ・仮想ディスプレイ）のキャプチャサービス
 public enum DisplayCaptureService {
-    public struct CaptureError: Error, Sendable {
-        public let code: String
-        public let message: String
-        public let hint: String
-    }
-
     public static func execute(
         arguments: JSONValue,
         upstream: UpstreamCaller,
@@ -30,13 +24,12 @@ public enum DisplayCaptureService {
         let outFile = arguments["out_file"]?.stringValue
         let session = arguments["session"]?.stringValue
 
-        // 仮想ディスプレイ一覧も含めて実機ディスプレイ一覧を収集
         var virtualIDs: Set<UInt32> = []
         if let adResp = try? await upstream.callTool(name: "agent_display", arguments: .object(["action": .string("list")])),
            let arr = adResp["structuredContent"]?["displays"]?.arrayValue {
             for item in arr {
-                if let did = item["display_id"]?.intValue {
-                    virtualIDs.insert(UInt32(did))
+                if let rawID = item["display_id"]?.intValue, let did = UInt32(exactly: rawID) {
+                    virtualIDs.insert(did)
                 }
             }
         }
@@ -49,18 +42,37 @@ public enum DisplayCaptureService {
             )
         }
 
-        // display_id 解決
+        // display_id 解決（負値や範囲外整数でのトラップを防止する）
         let targetDisplay: DisplayDescriptor?
-        if let reqInt = arguments["display_id"]?.intValue {
-            targetDisplay = displays.first { $0.displayID == UInt32(reqInt) }
-        } else if let reqStr = arguments["display_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !reqStr.isEmpty {
-            if reqStr.lowercased() == "primary" || reqStr.lowercased() == "main" {
-                targetDisplay = displays.first(where: \.isMain) ?? displays.first
-            } else if let parsed = UInt32(reqStr) {
-                targetDisplay = displays.first { $0.displayID == parsed }
+        if let rawVal = arguments["display_id"], rawVal != .null {
+            if let reqInt = rawVal.intValue {
+                guard let validID = UInt32(exactly: reqInt), validID > 0 else {
+                    return JSONRPC.toolResult(
+                        text: "Invalid display_id '\(reqInt)'. Must be a positive 32-bit integer or 'primary'.",
+                        structuredContent: .object(["code": .string("invalid_arguments")]),
+                        isError: true
+                    )
+                }
+                targetDisplay = displays.first { $0.displayID == validID }
+            } else if let reqStr = rawVal.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !reqStr.isEmpty {
+                if reqStr.lowercased() == "primary" || reqStr.lowercased() == "main" {
+                    targetDisplay = displays.first(where: \.isMain) ?? displays.first
+                } else if let parsed = UInt32(reqStr), parsed > 0 {
+                    targetDisplay = displays.first { $0.displayID == parsed }
+                } else {
+                    return JSONRPC.toolResult(
+                        text: "Invalid display_id '\(reqStr)'. Must be a positive integer or 'primary'.",
+                        structuredContent: .object(["code": .string("invalid_arguments")]),
+                        isError: true
+                    )
+                }
             } else {
-                targetDisplay = nil
+                return JSONRPC.toolResult(
+                    text: "Invalid display_id type. Expected positive integer or 'primary'.",
+                    structuredContent: .object(["code": .string("invalid_arguments")]),
+                    isError: true
+                )
             }
         } else {
             targetDisplay = displays.first(where: \.isMain) ?? displays.first
@@ -78,23 +90,43 @@ public enum DisplayCaptureService {
             )
         }
 
-        // 画面収録権限が無い場合、メインディスプレイなら上流の CuaDriver.app に自動フォールバックする
-        if !CGPreflightScreenCaptureAccess() {
-            if display.isMain {
-                var args: [String: JSONValue] = [:]
-                if maxDimension > 0 {
-                    args["max_image_dimension"] = .int(Int64(maxDimension))
-                }
-                if let outFile, !outFile.isEmpty {
-                    args["screenshot_out_file"] = .string(outFile)
-                }
-                if let session, !session.isEmpty {
-                    args["session"] = .string(session)
-                }
-                if let fallback = try? await upstream.callTool(name: "get_desktop_state", arguments: .object(args)) {
-                    return fallback
-                }
+        let cgImage: CGImage
+        var fallbackVia: String? = nil
+
+        if CGPreflightScreenCaptureAccess() {
+            do {
+                cgImage = try await captureCGImage(for: display)
+            } catch {
+                return JSONRPC.toolResult(
+                    text: "Failed to capture display \(display.displayID): \(error)",
+                    structuredContent: .object([
+                        "code": .string("capture_failed"),
+                        "display_id": .int(Int64(display.displayID)),
+                    ]),
+                    isError: true
+                )
             }
+        } else if display.isMain {
+            // メインディスプレイは CuaDriver.app の get_desktop_state 経由で画像を取得し、
+            // 指定された format / quality / max_dimension と座標メタデータへ正規化して返す
+            do {
+                cgImage = try await captureMainViaUpstreamFallback(
+                    maxDimension: maxDimension,
+                    session: session,
+                    upstream: upstream
+                )
+                fallbackVia = "cua-driver"
+            } catch {
+                return JSONRPC.toolResult(
+                    text: "Upstream fallback capture failed: \(error)",
+                    structuredContent: .object([
+                        "code": .string("capture_failed"),
+                        "display_id": .int(Int64(display.displayID)),
+                    ]),
+                    isError: true
+                )
+            }
+        } else {
             return JSONRPC.toolResult(
                 text: "Screen Recording permission is not granted to CuaSkyBridge for display_id=\(display.displayID). Grant Screen Recording to CuaSkyBridge.app in System Settings > Privacy & Security, or use cua-driver's get_window_state({pid, window_id}) for windows on that display.",
                 structuredContent: .object([
@@ -106,22 +138,6 @@ public enum DisplayCaptureService {
             )
         }
 
-        // ScreenCaptureKit で対象ディスプレイをキャプチャ（失敗時は screencapture -R フォールバック）
-        let cgImage: CGImage
-        do {
-            cgImage = try await captureCGImage(for: display)
-        } catch {
-            return JSONRPC.toolResult(
-                text: "Failed to capture display \(display.displayID): \(error)",
-                structuredContent: .object([
-                    "code": .string("capture_failed"),
-                    "display_id": .int(Int64(display.displayID)),
-                ]),
-                isError: true
-            )
-        }
-
-        // リサイズ＆エンコード
         guard let encoded = encodeImage(
             cgImage,
             format: format,
@@ -155,6 +171,9 @@ public enum DisplayCaptureService {
             "points_per_pixel_x": .double(pppX),
             "points_per_pixel_y": .double(pppY),
         ]
+        if let fallbackVia {
+            meta["fallback_via"] = .string(fallbackVia)
+        }
 
         if let outFile, !outFile.isEmpty {
             let expanded = (outFile as NSString).expandingTildeInPath
@@ -190,6 +209,43 @@ public enum DisplayCaptureService {
             structuredContent: .object(meta),
             extraContent: [imageBlock]
         )
+    }
+
+    /// 上流 `get_desktop_state` の PNG 画像（base64 または一時ファイル経由）をデコードして返す
+    private static func captureMainViaUpstreamFallback(
+        maxDimension: Int,
+        session: String?,
+        upstream: UpstreamCaller
+    ) async throws -> CGImage {
+        var args: [String: JSONValue] = [:]
+        if maxDimension > 0 {
+            args["max_image_dimension"] = .int(Int64(maxDimension))
+        }
+        if let session, !session.isEmpty {
+            args["session"] = .string(session)
+        }
+
+        let resp = try await upstream.callTool(name: "get_desktop_state", arguments: .object(args))
+        if resp["isError"]?.boolValue == true {
+            let msg = resp["content"]?.arrayValue?.first?["text"]?.stringValue ?? "get_desktop_state returned error"
+            throw NSError(domain: "DisplayCaptureService", code: 2, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+
+        // content の base64 画像ブロックからデコード
+        if let contentArr = resp["content"]?.arrayValue {
+            for item in contentArr where item["type"]?.stringValue == "image" {
+                if let b64 = item["data"]?.stringValue,
+                   let data = Data(base64Encoded: b64),
+                   let src = CGImageSourceCreateWithData(data as CFData, nil),
+                   let img = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+                    return img
+                }
+            }
+        }
+
+        throw NSError(domain: "DisplayCaptureService", code: 3, userInfo: [
+            NSLocalizedDescriptionKey: "upstream get_desktop_state returned no decodable image"
+        ])
     }
 
     private static func captureCGImage(for display: DisplayDescriptor) async throws -> CGImage {

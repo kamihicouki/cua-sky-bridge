@@ -106,4 +106,42 @@ struct TopologyRoutingTests {
         #expect(onActive == true)
         #expect(route == .cuaWindow)
     }
+
+    @Test("仮想ディスプレイ上の非アクティブSpaceウィンドウはoffspace_axとして扱われる")
+    func inactiveSpaceOnVirtualDisplayPreservesOffSpace() {
+        let win = WindowCandidate(
+            windowID: 204,
+            pid: 800,
+            appName: "TextEdit",
+            title: "メモ",
+            x: 4520, y: 40, width: 800, height: 600,
+            spaceIDs: [99],
+            onCurrentSpace: false,
+            isOnScreen: false
+        )
+        let (onActive, route) = TopologyService.recommendRoute(
+            window: win,
+            assignedDisplay: virtualDisplay,
+            activeSpaceIDs: [5, 9, 15]
+        )
+        #expect(onActive == false)
+        #expect(route == .offspaceAX)
+    }
+
+    @Test("複数サブディスプレイとSpace情報がUUIDで重複なく対応付けられる")
+    func uuidMatchingSeparatesMultipleSubDisplays() {
+        let spaces = [
+            SkyLightBridge.ManagedDisplaySpaceInfo(displayIdentifier: "UUID-MAIN", currentSpaceID: 5, spaceIDs: [5]),
+            SkyLightBridge.ManagedDisplaySpaceInfo(displayIdentifier: "UUID-SUB-1", currentSpaceID: 11, spaceIDs: [11, 12]),
+            SkyLightBridge.ManagedDisplaySpaceInfo(displayIdentifier: "UUID-SUB-2", currentSpaceID: 21, spaceIDs: [21, 22]),
+        ]
+        var used: Set<Int> = []
+        let mMain = TopologyService.matchSpaceInfo(isMain: true, displayUUID: "uuid-main", spaceInfos: spaces, usedIndices: &used)
+        let mSub1 = TopologyService.matchSpaceInfo(isMain: false, displayUUID: "UUID-SUB-1", spaceInfos: spaces, usedIndices: &used)
+        let mSub2 = TopologyService.matchSpaceInfo(isMain: false, displayUUID: "UUID-SUB-2", spaceInfos: spaces, usedIndices: &used)
+
+        #expect(mMain?.currentSpaceID == 5)
+        #expect(mSub1?.currentSpaceID == 11)
+        #expect(mSub2?.currentSpaceID == 21)
+    }
 }
