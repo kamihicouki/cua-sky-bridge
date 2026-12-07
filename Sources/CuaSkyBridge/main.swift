@@ -5,7 +5,8 @@ import Foundation
 
 @main
 struct CuaSkyBridgeCLI {
-    static func main() async {
+    /// 同期エントリーポイントにすることで、AppKit (`NSApp.run()`) が MainActor の非同期ジョブを塞がないようにする
+    static func main() {
         let rawArgs = Array(CommandLine.arguments.dropFirst())
         // Finder / LaunchServices 経由のダブルクリック起動時は "-psn_..." 引数が渡る場合がある
         let args = rawArgs.filter { !$0.hasPrefix("-psn_") }
@@ -22,8 +23,8 @@ struct CuaSkyBridgeCLI {
         // 引数なしでアプリを起動した場合は、メニューバー常駐 + 初期設定・権限ガイドウィンドウを表示する
         if args.isEmpty {
             let cuaBin = resolveDefaultCuaBin()
-            await MainActor.run {
-                MenuBarAppController.run(
+            MainActor.assumeIsolated {
+                _ = MenuBarAppController.runIfLockAcquired(
                     cuaBin: cuaBin,
                     httpHost: "127.0.0.1",
                     httpPort: 8766,
@@ -44,8 +45,8 @@ struct CuaSkyBridgeCLI {
             let portStr = parseOption("--http-port", in: rest) ?? "8766"
             let port = UInt16(portStr) ?? 8766
             let launchLabel = parseOption("--launchagent-label", in: rest)
-            await MainActor.run {
-                MenuBarAppController.run(
+            MainActor.assumeIsolated {
+                _ = MenuBarAppController.runIfLockAcquired(
                     cuaBin: cuaBin,
                     httpHost: "127.0.0.1",
                     httpPort: port,
@@ -57,8 +58,10 @@ struct CuaSkyBridgeCLI {
 
         case "mcp":
             let cuaBin = parseOption("--cua-bin", in: rest) ?? resolveDefaultCuaBin()
-            let code = await StdioTransport.run(cuaBin: cuaBin)
-            exit(code)
+            let exitCode = runAsyncAndWait {
+                await StdioTransport.run(cuaBin: cuaBin)
+            }
+            exit(exitCode)
 
         case "serve-http":
             let host = parseOption("--host", in: rest) ?? "127.0.0.1"
@@ -98,8 +101,8 @@ struct CuaSkyBridgeCLI {
             }
 
             if withMenubar {
-                await MainActor.run {
-                    MenuBarAppController.run(
+                let launchedUI = MainActor.assumeIsolated {
+                    MenuBarAppController.runIfLockAcquired(
                         cuaBin: cuaBin,
                         httpHost: host,
                         httpPort: server.boundPort,
@@ -108,44 +111,74 @@ struct CuaSkyBridgeCLI {
                         showWindowOnLaunch: false
                     )
                 }
-                return
+                if launchedUI {
+                    return
+                }
+                // ロックを他プロセスが保持していた場合はヘッドレス待機へフォールバックし HTTP を止めない
             }
 
-            // ヘッドレスモード：SIGINT / SIGTERM 受信まで待機
-            let sigSourceInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-            let sigSourceTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-            signal(SIGINT, SIG_IGN)
-            signal(SIGTERM, SIG_IGN)
-
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                sigSourceInt.setEventHandler {
-                    sigSourceInt.cancel()
-                    sigSourceTerm.cancel()
-                    cont.resume()
-                }
-                sigSourceTerm.setEventHandler {
-                    sigSourceInt.cancel()
-                    sigSourceTerm.cancel()
-                    cont.resume()
-                }
-                sigSourceInt.resume()
-                sigSourceTerm.resume()
-            }
-            await server.stop()
-            exit(0)
+            runHeadlessHTTPUntilSignal(server: server)
 
         case "doctor":
             let cuaBin = parseOption("--cua-bin", in: rest) ?? resolveDefaultCuaBin()
             let portStr = parseOption("--http-port", in: rest)
             let httpPort = portStr.flatMap { UInt16($0) }
             let asJSON = rest.contains("--json")
-            await runDoctor(cuaBin: cuaBin, httpPort: httpPort, asJSON: asJSON)
+            let exitCode: Int32 = runAsyncAndWait {
+                await runDoctor(cuaBin: cuaBin, httpPort: httpPort, asJSON: asJSON)
+                return 0
+            }
+            exit(exitCode)
 
         default:
             fputs("不明なサブコマンド: \(cmd)\n", stderr)
             printUsage()
             exit(1)
         }
+    }
+
+    private final class AsyncResultBox<V: Sendable>: @unchecked Sendable {
+        var value: V?
+    }
+
+    private static func runAsyncAndWait<T: Sendable>(_ operation: @escaping @Sendable () async -> T) -> T {
+        let box = AsyncResultBox<T>()
+        let sem = DispatchSemaphore(value: 0)
+        Task.detached(priority: .userInitiated) {
+            box.value = await operation()
+            sem.signal()
+        }
+        sem.wait()
+        return box.value!
+    }
+
+    private static func runHeadlessHTTPUntilSignal(server: HTTPBridgeServer) -> Never {
+        let sem = DispatchSemaphore(value: 0)
+        let sigQueue = DispatchQueue(label: "io.github.kamihicouki.cua-sky-bridge.signal")
+        let sigSourceInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
+        let sigSourceTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueue)
+        signal(SIGINT, SIG_IGN)
+        signal(SIGTERM, SIG_IGN)
+
+        sigSourceInt.setEventHandler {
+            sigSourceInt.cancel()
+            sigSourceTerm.cancel()
+            sem.signal()
+        }
+        sigSourceTerm.setEventHandler {
+            sigSourceInt.cancel()
+            sigSourceTerm.cancel()
+            sem.signal()
+        }
+        sigSourceInt.resume()
+        sigSourceTerm.resume()
+
+        sem.wait()
+        runAsyncAndWait {
+            await server.stop()
+            return ()
+        }
+        exit(0)
     }
 
     private static func runDoctor(cuaBin: String, httpPort: UInt16?, asJSON: Bool) async {

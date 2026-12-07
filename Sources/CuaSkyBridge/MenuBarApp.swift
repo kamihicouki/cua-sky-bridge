@@ -9,6 +9,7 @@ extension Notification.Name {
 }
 
 /// メニューバー常駐および初期設定ウィンドウを管理する AppKit コントローラ
+/// 同期メインスレッド（`NSApp.run()`）から直接実行され、MainActor 非同期ジョブと競合しない設計。
 @MainActor
 final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     private let cuaBin: String
@@ -21,7 +22,7 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
     private var statusItem: NSStatusItem?
     private var setupWindow: NSWindow?
     private var viewModel: OnboardingViewModel?
-    private var lockFD: Int32 = -1
+    private var lockFD: Int32
     private var signalSources: [DispatchSourceSignal] = []
 
     init(
@@ -30,7 +31,8 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
         httpPort: UInt16 = 8766,
         launchAgentLabel: String? = nil,
         httpServer: HTTPBridgeServer? = nil,
-        showWindowOnLaunch: Bool
+        showWindowOnLaunch: Bool,
+        lockFD: Int32
     ) {
         self.cuaBin = cuaBin
         self.httpHost = httpHost
@@ -38,11 +40,12 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
         self.launchAgentLabel = launchAgentLabel
         self.httpServer = httpServer
         self.showWindowOnLaunch = showWindowOnLaunch
+        self.lockFD = lockFD
         super.init()
     }
 
-    /// 単一 GUI/メニューバーインスタンス用ロックの取得を試みる（取得済みなら false）
-    private static func tryAcquireGUILock() -> Int32? {
+    /// 単一 GUI/メニューバーインスタンス用ロックを非ブロッキングで1回だけ取得する
+    static func tryAcquireGUILock() -> Int32? {
         let dir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".cache/cua-sky-bridge", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -62,39 +65,38 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
         return fd
     }
 
-    /// 既存メニューバー常駐プロセスが稼働していれば通知を送ってウィンドウを開かせる
-    static func notifyExistingGUIAndExitIfRunning() -> Bool {
-        if let fd = tryAcquireGUILock() {
-            // まだ誰も常駐していないのでロックを一旦解放し、自身が常駐ホストとして起動する
-            var unlock = Darwin.flock()
-            unlock.l_type = Int16(F_UNLCK)
-            unlock.l_whence = Int16(SEEK_SET)
-            unlock.l_start = 0
-            unlock.l_len = 0
-            _ = fcntl(fd, F_SETLK, &unlock)
-            Darwin.close(fd)
-            return false
-        }
-
+    /// 既存メニューバー常駐側へ設定ウィンドウ表示通知を送る
+    static func postOpenSetupNotification() {
         DistributedNotificationCenter.default().postNotificationName(
             .cuaSkyOpenSetup,
             object: nil,
             userInfo: nil,
             deliverImmediately: true
         )
-        return true
     }
 
-    static func run(
+    /// NSApplication.delegate は weak 参照のため、強参照を静的プロパティに保持する
+    private static var activeController: MenuBarAppController?
+
+    /// GUI モードを起動する（ロック取得に失敗した場合は UI を起動せず false を返す）
+    @discardableResult
+    static func runIfLockAcquired(
         cuaBin: String,
         httpHost: String = "127.0.0.1",
         httpPort: UInt16 = 8766,
         launchAgentLabel: String? = nil,
         httpServer: HTTPBridgeServer? = nil,
         showWindowOnLaunch: Bool
-    ) {
-        if httpServer == nil, notifyExistingGUIAndExitIfRunning() {
-            return
+    ) -> Bool {
+        guard let fd = tryAcquireGUILock() else {
+            if httpServer == nil {
+                // 既存の常駐 GUI へウィンドウ前面表示を依頼して終了
+                postOpenSetupNotification()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            } else {
+                fputs("[cua-sky-bridge] menubar UI is already owned by another instance; continuing HTTP server in headless mode.\n", stderr)
+            }
+            return false
         }
 
         let app = NSApplication.shared
@@ -105,11 +107,14 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
             httpPort: httpPort,
             launchAgentLabel: launchAgentLabel,
             httpServer: httpServer,
-            showWindowOnLaunch: showWindowOnLaunch
+            showWindowOnLaunch: showWindowOnLaunch,
+            lockFD: fd
         )
-        controller.lockFD = tryAcquireGUILock() ?? -1
+        Self.activeController = controller
         app.delegate = controller
         app.run()
+        Self.activeController = nil
+        return true
     }
 
     // MARK: - NSApplicationDelegate
@@ -166,7 +171,6 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
 
     func menuWillOpen(_ menu: NSMenu) {
         rebuildMenu(menu)
-        // メニューを開いたタイミングで最新スナップショットを取得してツールチップ等も同期する
         Task { [weak self] in
             guard let self else { return }
             let snap = await BridgeDiagnostics.collect(
@@ -261,8 +265,15 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
 
         menu.addItem(.separator())
 
-        let quitTitle = httpServer != nil ? "HTTPブリッジを停止して終了" : "終了"
-        let quitItem = NSMenuItem(title: quitTitle, action: #selector(quitApp), keyEquivalent: "q")
+        let quitTitle: String
+        if httpServer != nil {
+            quitTitle = (launchAgentLabel?.isEmpty == false)
+                ? "HTTPブリッジを停止して常駐解除"
+                : "HTTPブリッジを停止して終了"
+        } else {
+            quitTitle = "終了"
+        }
+        let quitItem = NSMenuItem(title: quitTitle, action: #selector(quitFromMenu), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
     }
@@ -325,10 +336,25 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
         }
     }
 
-    @objc private func quitApp() {
+    /// ユーザー操作による明示的な終了（LaunchAgent 管理下の場合は KeepAlive 再起動を防ぐため bootout する）
+    @objc private func quitFromMenu() {
+        let label = launchAgentLabel
+        shutdownAndTerminate(unloadLaunchAgentLabel: label)
+    }
+
+    /// シグナル受信やメニューからの安全終了処理
+    private func shutdownAndTerminate(unloadLaunchAgentLabel: String?) {
         if let server = httpServer {
-            Task {
+            let uid = getuid()
+            Task.detached(priority: .userInitiated) {
                 await server.stop()
+                if let label = unloadLaunchAgentLabel, !label.isEmpty {
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                    proc.arguments = ["bootout", "gui/\(uid)/\(label)"]
+                    try? proc.run()
+                    proc.waitUntilExit()
+                }
                 await MainActor.run {
                     NSApp.terminate(nil)
                 }
@@ -343,7 +369,8 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             source.setEventHandler { [weak self] in
-                self?.quitApp()
+                // シグナル終了時は launchd のライフサイクルと衝突しないよう bootout は行わない
+                self?.shutdownAndTerminate(unloadLaunchAgentLabel: nil)
             }
             source.resume()
             signalSources.append(source)
