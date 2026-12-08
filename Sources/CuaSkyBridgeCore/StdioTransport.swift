@@ -2,9 +2,19 @@ import Foundation
 
 /// `cua-sky-bridge mcp` 用の改行区切り JSON-RPC stdio トランスポート
 public enum StdioTransport {
-    public static func run(cuaBin: String, cuaArgs: [String] = ["mcp"]) async -> Int32 {
+    public static func run(
+        cuaBin: String,
+        cuaArgs: [String] = ["mcp"],
+        activityRegistry: ClientActivityRegistry = .shared
+    ) async -> Int32 {
+        let sessionID = "stdio-\(getpid())"
+        let parentName = ClientActivityRegistry.processName(for: getppid())
         let upstream = UpstreamProcessSession(executablePath: cuaBin, arguments: cuaArgs)
-        let multiplexer = BridgeMultiplexer(upstream: upstream)
+        let multiplexer = BridgeMultiplexer(
+            upstream: upstream,
+            sessionID: sessionID,
+            activityRegistry: activityRegistry
+        )
 
         // 先に上流プロセスとの接続準備を検証する
         do {
@@ -13,6 +23,17 @@ public enum StdioTransport {
             let msg = "cua-sky-bridge: failed to start upstream '\(cuaBin)': \(error)\n"
             FileHandle.standardError.write(Data(msg.utf8))
             return 1
+        }
+
+        activityRegistry.register(
+            sessionID: sessionID,
+            transport: "stdio",
+            ownerPID: getpid(),
+            parentProcessName: parentName,
+            clientName: parentName ?? "stdio-client"
+        )
+        defer {
+            activityRegistry.unregister(sessionID: sessionID)
         }
 
         let input = FileHandle.standardInput

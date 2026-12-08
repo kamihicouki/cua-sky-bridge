@@ -27,6 +27,8 @@ final class OnboardingViewModel: ObservableObject {
     }
 
     private var cachedCuaVersion: String?
+    private var cachedExistingProfileGranted: Bool?
+    private var pollCycleCount = 0
     private var pollTask: Task<Void, Never>?
 
     init(
@@ -81,16 +83,20 @@ final class OnboardingViewModel: ObservableObject {
     }
 
     func refresh(forceReloadVersion: Bool = false) async {
+        pollCycleCount += 1
+        let refreshGrant = forceReloadVersion || cachedExistingProfileGranted == nil || (pollCycleCount % 5 == 0)
         let latest = await BridgeDiagnostics.collect(
             cuaBin: cuaBin,
             httpHost: httpHost,
             httpPort: httpPort,
             inProcessHTTPHealthy: inProcessHTTPServer ? true : nil,
-            cachedCuaVersion: forceReloadVersion ? nil : cachedCuaVersion
+            cachedCuaVersion: forceReloadVersion ? nil : cachedCuaVersion,
+            cachedExistingProfileGranted: refreshGrant ? nil : cachedExistingProfileGranted
         )
         if latest.cuaVersion != "unknown" && latest.cuaVersion != "not installed" {
             cachedCuaVersion = latest.cuaVersion
         }
+        cachedExistingProfileGranted = latest.cuaExistingProfileGranted
         let running: Bool
         if inProcessHTTPServer {
             running = true
@@ -241,13 +247,14 @@ struct OnboardingView: View {
                     stepAccessibilityCard
                     stepScreenRecordingCard
                     stepStatusAndQuickConfigCard
+                    stepActiveClientsCard
                 }
                 .padding(18)
             }
             Divider()
             footerBar
         }
-        .frame(width: 580, height: 640)
+        .frame(width: 600, height: 700)
         .onAppear { model.startPolling() }
         .onDisappear { model.stopPolling() }
     }
@@ -319,6 +326,17 @@ struct OnboardingView: View {
                 .font(.caption2.monospaced())
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
+            HStack(spacing: 6) {
+                Image(systemName: model.snapshot.cuaExistingProfileGranted ? "checkmark.shield.fill" : "exclamationmark.shield")
+                    .foregroundStyle(model.snapshot.cuaExistingProfileGranted ? Color.green : Color.orange)
+                Text(
+                    model.snapshot.cuaExistingProfileGranted
+                        ? "既存Chromeプロファイル CDP 接続 (--grant existing-profile): 許可済み"
+                        : "既存Chromeプロファイル CDP 接続: 未設定（LaunchAgent で --grant existing-profile 推奨）"
+                )
+                    .font(.caption2)
+                    .foregroundStyle(model.snapshot.cuaExistingProfileGranted ? Color.secondary : Color.orange)
+            }
             if !model.snapshot.cuaExecutable {
                 HStack {
                     Button("インストールコマンドをコピー") {
@@ -475,6 +493,64 @@ struct OnboardingView: View {
                 }
             }
             .padding(.top, 4)
+        }
+    }
+
+    private var stepActiveClientsCard: some View {
+        let clients = model.snapshot.activeClients
+        let anyRunning = clients.contains { $0.activeToolName != nil }
+        let clientStatus: String
+        if anyRunning {
+            clientStatus = "⚡ 実行中 (\(clients.count)件)"
+        } else if !clients.isEmpty {
+            clientStatus = "\(clients.count)件接続中"
+        } else {
+            clientStatus = "待機中 (0件)"
+        }
+
+        return StepCard(
+            stepNumber: 5,
+            title: "接続中クライアントと利用状況",
+            statusText: clientStatus,
+            isOK: !clients.isEmpty || model.snapshot.httpHealthy
+        ) {
+            if clients.isEmpty {
+                Text("現在接続中のクライアントはありません（Antigravity やリモートクライアントが接続するとリアルタイム表示されます）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(clients) { client in
+                        HStack(alignment: .top, spacing: 8) {
+                            Text(client.transport.uppercased())
+                                .font(.caption2.bold().monospaced())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    (client.transport == "http" ? Color.blue : Color.purple).opacity(0.16),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(client.transport == "http" ? Color.blue : Color.purple)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(client.clientName + (client.clientVersion.map { " (\($0))" } ?? ""))
+                                        .font(.caption.weight(.semibold))
+                                    Text("• \(client.remoteAddress ?? client.parentProcessName ?? "pid \(client.ownerPID)")")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text(client.statusSummary())
+                                    .font(.caption2)
+                                    .foregroundStyle(client.activeToolName != nil ? Color.orange : Color.secondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(8)
+                        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+            }
         }
     }
 

@@ -5,6 +5,8 @@ public actor BridgeMultiplexer {
     public let upstream: UpstreamProcessSession
     private let offSpaceAX: OffSpaceAXService
     private let workspace: WorkspaceSessionService
+    private let sessionID: String?
+    private let activityRegistry: ClientActivityRegistry?
 
     public static let bridgeVersion = "0.1.0"
 
@@ -144,11 +146,15 @@ public actor BridgeMultiplexer {
     public init(
         upstream: UpstreamProcessSession,
         offSpaceAX: OffSpaceAXService = .shared,
-        workspace: WorkspaceSessionService = .shared
+        workspace: WorkspaceSessionService = .shared,
+        sessionID: String? = nil,
+        activityRegistry: ClientActivityRegistry? = nil
     ) {
         self.upstream = upstream
         self.offSpaceAX = offSpaceAX
         self.workspace = workspace
+        self.sessionID = sessionID
+        self.activityRegistry = activityRegistry
     }
 
     /// 1 件の JSON-RPC メッセージを処理する（Notification の場合は nil を返す）
@@ -159,6 +165,9 @@ public actor BridgeMultiplexer {
 
         // id が無いメッセージは JSON-RPC Notification
         guard let id = message["id"] else {
+            if let sessionID {
+                activityRegistry?.recordActivity(sessionID: sessionID)
+            }
             try? await upstream.sendNotification(message)
             return nil
         }
@@ -166,10 +175,23 @@ public actor BridgeMultiplexer {
         do {
             switch method {
             case "initialize":
+                if let sessionID {
+                    let clientInfo = message["params"]?["clientInfo"]
+                    let name = clientInfo?["name"]?.stringValue
+                    let version = clientInfo?["version"]?.stringValue
+                    activityRegistry?.updateClientInfo(
+                        sessionID: sessionID,
+                        clientName: name,
+                        clientVersion: version
+                    )
+                }
                 let upstreamResp = try await upstream.forwardRequest(message)
                 return augmentInitializeResponse(upstreamResp)
 
             case "tools/list":
+                if let sessionID {
+                    activityRegistry?.recordActivity(sessionID: sessionID)
+                }
                 let upstreamResp = try await upstream.forwardRequest(message)
                 return augmentToolsListResponse(upstreamResp)
 
@@ -177,6 +199,15 @@ public actor BridgeMultiplexer {
                 let params = message["params"] ?? .object([:])
                 let toolName = params["name"]?.stringValue ?? ""
                 let args = params["arguments"] ?? .object([:])
+                let callID = UUID().uuidString
+                if let sessionID, !toolName.isEmpty {
+                    activityRegistry?.recordToolStart(sessionID: sessionID, toolName: toolName, callID: callID)
+                }
+                defer {
+                    if let sessionID, !toolName.isEmpty {
+                        activityRegistry?.recordToolFinish(sessionID: sessionID, toolName: toolName, callID: callID)
+                    }
+                }
 
                 switch toolName {
                 case "cua_sky_topology":
@@ -196,6 +227,9 @@ public actor BridgeMultiplexer {
                 }
 
             default:
+                if let sessionID {
+                    activityRegistry?.recordActivity(sessionID: sessionID)
+                }
                 return try await upstream.forwardRequest(message)
             }
         } catch {

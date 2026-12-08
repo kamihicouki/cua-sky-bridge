@@ -17,6 +17,8 @@ public struct BridgeStatusSnapshot: Sendable, Equatable {
     public let httpHost: String
     public let httpPort: UInt16?
     public let httpHealthy: Bool
+    public let cuaExistingProfileGranted: Bool
+    public let activeClients: [ClientConnectionInfo]
 
     public init(
         bridgeVersion: String,
@@ -31,7 +33,9 @@ public struct BridgeStatusSnapshot: Sendable, Equatable {
         displays: [DisplayDescriptor],
         httpHost: String,
         httpPort: UInt16?,
-        httpHealthy: Bool
+        httpHealthy: Bool,
+        cuaExistingProfileGranted: Bool = false,
+        activeClients: [ClientConnectionInfo] = []
     ) {
         self.bridgeVersion = bridgeVersion
         self.cuaBin = cuaBin
@@ -46,6 +50,8 @@ public struct BridgeStatusSnapshot: Sendable, Equatable {
         self.httpHost = httpHost
         self.httpPort = httpPort
         self.httpHealthy = httpHealthy
+        self.cuaExistingProfileGranted = cuaExistingProfileGranted
+        self.activeClients = activeClients
     }
 
     /// すべての権限とコンポーネントが揃っているか
@@ -60,6 +66,7 @@ public struct BridgeStatusSnapshot: Sendable, Equatable {
             "cua_bin": .string(cuaBin),
             "cua_executable": .bool(cuaExecutable),
             "cua_version": .string(cuaVersion),
+            "cua_existing_profile_granted": .bool(cuaExistingProfileGranted),
             "bridge_permissions": .object([
                 "accessibility": .bool(bridgeAXTrusted),
                 "screen_recording": .bool(bridgeScreenRecording),
@@ -75,6 +82,7 @@ public struct BridgeStatusSnapshot: Sendable, Equatable {
                 "healthy": .bool(httpHealthy),
             ]),
             "displays": .array(displays.map { $0.toJSON() }),
+            "active_clients": .array(activeClients.map { $0.toJSON() }),
         ])
     }
 }
@@ -87,7 +95,9 @@ public enum BridgeDiagnostics {
         httpPort: UInt16? = nil,
         inProcessHTTPHealthy: Bool? = nil,
         cachedCuaVersion: String? = nil,
-        skyLight: SkyLightBridge = .shared
+        cachedExistingProfileGranted: Bool? = nil,
+        skyLight: SkyLightBridge = .shared,
+        activityRegistry: ClientActivityRegistry = .shared
     ) async -> BridgeStatusSnapshot {
         let cuaExists = FileManager.default.isExecutableFile(atPath: cuaBin)
         let cuaVersion: String
@@ -99,10 +109,20 @@ public enum BridgeDiagnostics {
             cuaVersion = "not installed"
         }
 
+        let existingProfileGranted: Bool
+        if let cached = cachedExistingProfileGranted {
+            existingProfileGranted = cached
+        } else if cuaExists {
+            existingProfileGranted = await detectExistingProfileGranted(cuaBin: cuaBin)
+        } else {
+            existingProfileGranted = false
+        }
+
         let displays = TopologyService.collectDisplays(skyLight: skyLight)
         let activeSpace = skyLight.activeSpaceID()
         let axTrusted = AXIsProcessTrusted()
         let screenOK = CGPreflightScreenCaptureAccess()
+        let clients = activityRegistry.listActiveClients()
 
         let httpHealthy: Bool
         if let direct = inProcessHTTPHealthy {
@@ -126,8 +146,77 @@ public enum BridgeDiagnostics {
             displays: displays,
             httpHost: httpHost,
             httpPort: httpPort,
-            httpHealthy: httpHealthy
+            httpHealthy: httpHealthy,
+            cuaExistingProfileGranted: existingProfileGranted,
+            activeClients: clients
         )
+    }
+
+    /// 稼働中 `cua-driver` デーモンに `--grant existing-profile` が付与されているか判定する
+    public static func detectExistingProfileGranted(cuaBin: String) async -> Bool {
+        let binName = URL(fileURLWithPath: cuaBin).lastPathComponent.lowercased()
+        guard binName.contains("cua") else {
+            return false
+        }
+        return await Task.detached(priority: .utility) {
+            guard let statusOut = runCommandOutput(executablePath: cuaBin, arguments: ["status"]) else {
+                return false
+            }
+            if statusOut.contains("existing-profile") {
+                return true
+            }
+            guard let pid = parseDaemonPID(fromStatusOutput: statusOut) else {
+                return false
+            }
+            guard let psArgs = runCommandOutput(executablePath: "/bin/ps", arguments: ["-o", "args=", "-p", "\(pid)"]) else {
+                return false
+            }
+            return commandLineGrantsExistingProfile(psArgs)
+        }.value
+    }
+
+    public static func parseDaemonPID(fromStatusOutput output: String) -> Int32? {
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("pid:") {
+                let value = line.dropFirst(4).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let pid = Int32(value), pid > 0 {
+                    return pid
+                }
+            }
+        }
+        return nil
+    }
+
+    public static func commandLineGrantsExistingProfile(_ commandLine: String) -> Bool {
+        let tokens = commandLine.split(whereSeparator: \.isWhitespace).map(String.init)
+        for (idx, token) in tokens.enumerated() {
+            if token == "--dangerously-bypass-approvals" || token == "--grant=existing-profile" {
+                return true
+            }
+            if token == "--grant", idx + 1 < tokens.count, tokens[idx + 1] == "existing-profile" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func runCommandOutput(executablePath: String, arguments: [String]) -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executablePath)
+        proc.arguments = arguments
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        guard (try? proc.run()) != nil else {
+            return nil
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
     }
 
     private static func readCuaVersion(cuaBin: String) async -> String {

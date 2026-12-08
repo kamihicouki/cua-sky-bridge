@@ -76,6 +76,7 @@ public final class HTTPBridgeServer: @unchecked Sendable {
     private struct SessionEntry {
         let multiplexer: BridgeMultiplexer
         var lastUsed: Date
+        var inFlightCount: Int
     }
 
     private actor SessionStore {
@@ -84,63 +85,101 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         private let cuaArgs: [String]
         private let maxSessions: Int
         private let idleTTL: TimeInterval
+        private let pruneInterval: TimeInterval
         private let offSpaceAX: OffSpaceAXService
         private let workspace: WorkspaceSessionService
+        private let activityRegistry: ClientActivityRegistry
 
         init(
             cuaBin: String,
             cuaArgs: [String],
             offSpaceAX: OffSpaceAXService = .shared,
             workspace: WorkspaceSessionService = .shared,
-            maxSessions: Int = 16,
-            idleTTL: TimeInterval = 600
+            activityRegistry: ClientActivityRegistry = .shared,
+            maxSessions: Int = 12,
+            idleTTL: TimeInterval = 300,
+            pruneInterval: TimeInterval = 60
         ) {
             self.cuaBin = cuaBin
             self.cuaArgs = cuaArgs
             self.offSpaceAX = offSpaceAX
             self.workspace = workspace
+            self.activityRegistry = activityRegistry
             self.maxSessions = maxSessions
             self.idleTTL = idleTTL
+            self.pruneInterval = pruneInterval
         }
 
-        func createSession() async -> (id: String, multiplexer: BridgeMultiplexer) {
+        enum CreateSessionResult {
+            case created(id: String, multiplexer: BridgeMultiplexer)
+            case capacityExhausted
+        }
+
+        func createSession(userAgent: String?, remoteAddress: String?) async -> CreateSessionResult {
             await pruneExpired()
-            if sessions.count >= maxSessions,
-               let oldest = sessions.min(by: { $0.value.lastUsed < $1.value.lastUsed }) {
-                let evicted = sessions.removeValue(forKey: oldest.key)
+            if sessions.count >= maxSessions {
+                guard let oldestIdle = sessions.filter({ $0.value.inFlightCount == 0 }).min(by: { $0.value.lastUsed < $1.value.lastUsed }) else {
+                    return .capacityExhausted
+                }
+                let evicted = sessions.removeValue(forKey: oldestIdle.key)
+                activityRegistry.unregister(sessionID: "http-\(oldestIdle.key)")
                 await evicted?.multiplexer.close()
             }
             let sid = UUID().uuidString.lowercased()
+            let registryID = "http-\(sid)"
             let upstream = UpstreamProcessSession(executablePath: cuaBin, arguments: cuaArgs)
             let mux = BridgeMultiplexer(
                 upstream: upstream,
                 offSpaceAX: offSpaceAX,
-                workspace: workspace
+                workspace: workspace,
+                sessionID: registryID,
+                activityRegistry: activityRegistry
             )
-            sessions[sid] = SessionEntry(multiplexer: mux, lastUsed: Date())
-            return (sid, mux)
+            activityRegistry.register(
+                sessionID: registryID,
+                transport: "http",
+                ownerPID: getpid(),
+                clientName: Self.inferClientName(fromUserAgent: userAgent),
+                userAgent: userAgent,
+                remoteAddress: remoteAddress,
+                idleTimeoutSec: idleTTL + pruneInterval + 5
+            )
+            sessions[sid] = SessionEntry(multiplexer: mux, lastUsed: Date(), inFlightCount: 1)
+            return .created(id: sid, multiplexer: mux)
         }
 
-        func multiplexer(for sessionID: String) -> BridgeMultiplexer? {
+        func beginRequest(for sessionID: String) -> BridgeMultiplexer? {
             guard var entry = sessions[sessionID] else { return nil }
             entry.lastUsed = Date()
+            entry.inFlightCount += 1
             sessions[sessionID] = entry
             return entry.multiplexer
+        }
+
+        func endRequest(for sessionID: String) {
+            guard var entry = sessions[sessionID] else { return }
+            entry.inFlightCount = max(0, entry.inFlightCount - 1)
+            entry.lastUsed = Date()
+            sessions[sessionID] = entry
         }
 
         func removeSession(_ sessionID: String) async -> Bool {
             guard let removed = sessions.removeValue(forKey: sessionID) else {
                 return false
             }
+            activityRegistry.unregister(sessionID: "http-\(sessionID)")
             await removed.multiplexer.close()
             return true
         }
 
         func pruneExpired() async {
             let cutoff = Date().addingTimeInterval(-idleTTL)
-            let expiredIDs = sessions.filter { $0.value.lastUsed < cutoff }.map(\.key)
+            let expiredIDs = sessions
+                .filter { $0.value.inFlightCount == 0 && $0.value.lastUsed < cutoff }
+                .map(\.key)
             for id in expiredIDs {
                 if let entry = sessions.removeValue(forKey: id) {
+                    activityRegistry.unregister(sessionID: "http-\(id)")
                     await entry.multiplexer.close()
                 }
             }
@@ -149,9 +188,20 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         func closeAll() async {
             let all = sessions
             sessions.removeAll()
-            for (_, entry) in all {
+            for (sid, entry) in all {
+                activityRegistry.unregister(sessionID: "http-\(sid)")
                 await entry.multiplexer.close()
             }
+        }
+
+        private static func inferClientName(fromUserAgent userAgent: String?) -> String {
+            guard let clean = ClientActivityRegistry.sanitize(userAgent), !clean.isEmpty else {
+                return "http-client"
+            }
+            if let token = clean.split(separator: " ").first {
+                return String(token)
+            }
+            return clean
         }
     }
 
@@ -159,10 +209,12 @@ public final class HTTPBridgeServer: @unchecked Sendable {
     private let requestedPort: UInt16
     private let expectedAuthHeader: String
     private let store: SessionStore
+    private let pruneInterval: TimeInterval
     private let maxBodyBytes: Int
 
     private var listenFD: Int32 = -1
     private var acceptQueue: DispatchQueue?
+    private var pruneTask: Task<Void, Never>?
     private let connectionQueue = DispatchQueue(
         label: "io.github.kamihicouki.cua-sky-bridge.conn",
         qos: .userInitiated,
@@ -180,6 +232,10 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         cuaArgs: [String] = ["mcp"],
         offSpaceAX: OffSpaceAXService = .shared,
         workspace: WorkspaceSessionService = .shared,
+        activityRegistry: ClientActivityRegistry = .shared,
+        maxSessions: Int = 12,
+        idleTTL: TimeInterval = 300,
+        pruneInterval: TimeInterval = 60,
         maxBodyBytes: Int = 16 * 1024 * 1024
     ) {
         self.host = host
@@ -189,8 +245,13 @@ public final class HTTPBridgeServer: @unchecked Sendable {
             cuaBin: cuaBin,
             cuaArgs: cuaArgs,
             offSpaceAX: offSpaceAX,
-            workspace: workspace
+            workspace: workspace,
+            activityRegistry: activityRegistry,
+            maxSessions: maxSessions,
+            idleTTL: idleTTL,
+            pruneInterval: pruneInterval
         )
+        self.pruneInterval = pruneInterval
         self.maxBodyBytes = maxBodyBytes
     }
 
@@ -247,20 +308,37 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         queue.async { [weak self] in
             self?.acceptLoop(listenFD: fd)
         }
+
+        let storeRef = store
+        let intervalNs = UInt64(max(0.02, pruneInterval) * 1_000_000_000)
+        let reaper = Task.detached(priority: .utility) {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: intervalNs)
+                if Task.isCancelled { break }
+                await storeRef.pruneExpired()
+            }
+        }
+        stateLock.withLock {
+            pruneTask = reaper
+        }
     }
 
-    private func markStoppedAndTakeListenFD() -> Int32? {
+    private func markStoppedAndTakeResources() -> (fd: Int32?, reaper: Task<Void, Never>?) {
         stateLock.withLock {
-            if isStopped { return nil }
+            if isStopped { return (nil, nil) }
             isStopped = true
             let fd = listenFD
             listenFD = -1
-            return fd
+            let task = pruneTask
+            pruneTask = nil
+            return (fd, task)
         }
     }
 
     public func stop() async {
-        if let fd = markStoppedAndTakeListenFD(), fd >= 0 {
+        let resources = markStoppedAndTakeResources()
+        resources.reaper?.cancel()
+        if let fd = resources.fd, fd >= 0 {
             Darwin.shutdown(fd, SHUT_RDWR)
             Darwin.close(fd)
         }
@@ -285,13 +363,15 @@ public final class HTTPBridgeServer: @unchecked Sendable {
                 break
             }
 
+            let peerIP = Self.formatSocketAddress(&clientAddr)
+
             // SIGPIPE でのプロセス終了を防ぐ
             var noSigPipe: Int32 = 1
             Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
             // ブロッキングソケットI/Oは GCD の concurrent queue 上で処理し、Swift Concurrency 協調スレッドプールを占有しない
             connectionQueue.async { [weak self] in
-                self?.handleConnectionSync(fd: clientFD)
+                self?.handleConnectionSync(fd: clientFD, peerAddress: peerIP)
             }
         }
     }
@@ -302,9 +382,10 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         let headers: [(name: String, value: String)]
         let body: Data
         let wantsClose: Bool
+        let peerAddress: String?
     }
 
-    private func handleConnectionSync(fd: Int32) {
+    private func handleConnectionSync(fd: Int32, peerAddress: String?) {
         defer { Darwin.close(fd) }
 
         var tv = timeval(tv_sec: 30, tv_usec: 0)
@@ -312,7 +393,7 @@ public final class HTTPBridgeServer: @unchecked Sendable {
 
         var buffer = Data()
         while !shouldStop() {
-            let parseOutcome = readNextRequest(fd: fd, buffer: &buffer)
+            let parseOutcome = readNextRequest(fd: fd, buffer: &buffer, peerAddress: peerAddress)
             switch parseOutcome {
             case .eof:
                 return
@@ -420,7 +501,7 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         case request(ParsedRequest)
     }
 
-    private func readNextRequest(fd: Int32, buffer: inout Data) -> ReadOutcome {
+    private func readNextRequest(fd: Int32, buffer: inout Data, peerAddress: String?) -> ReadOutcome {
         let separator = Data([0x0D, 0x0A, 0x0D, 0x0A])
         var temp = [UInt8](repeating: 0, count: 16384)
 
@@ -515,7 +596,8 @@ public final class HTTPBridgeServer: @unchecked Sendable {
             path: path,
             headers: headers,
             body: body,
-            wantsClose: wantsClose
+            wantsClose: wantsClose,
+            peerAddress: peerAddress
         ))
     }
 
@@ -551,16 +633,30 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         }
 
         let method = message["method"]?.stringValue
+        let userAgent = req.headers.first { $0.name.lowercased() == "user-agent" }?.value
+        let remoteAddr = Self.extractRemoteAddress(from: req.headers, peerAddress: req.peerAddress)
         let activeSessionID: String
         let mux: BridgeMultiplexer
         var ephemeralOneShot = false
 
         if method == "initialize" {
-            let created = await store.createSession()
-            activeSessionID = created.id
-            mux = created.multiplexer
+            switch await store.createSession(userAgent: userAgent, remoteAddress: remoteAddr) {
+            case .created(let id, let m):
+                activeSessionID = id
+                mux = m
+            case .capacityExhausted:
+                return RoutedResponse(
+                    status: 503,
+                    headers: [
+                        ("Content-Type", "application/json"),
+                        ("Retry-After", "2"),
+                        ("Cache-Control", "no-store"),
+                    ],
+                    body: Data(#"{"error":"too_many_active_sessions"}"#.utf8)
+                )
+            }
         } else if let sid = sessionHeader, !sid.isEmpty {
-            guard let existing = await store.multiplexer(for: sid) else {
+            guard let existing = await store.beginRequest(for: sid) else {
                 return RoutedResponse(
                     status: 404,
                     headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
@@ -570,15 +666,29 @@ public final class HTTPBridgeServer: @unchecked Sendable {
             activeSessionID = sid
             mux = existing
         } else {
-            let created = await store.createSession()
-            activeSessionID = created.id
-            mux = created.multiplexer
-            ephemeralOneShot = true
+            switch await store.createSession(userAgent: userAgent, remoteAddress: remoteAddr) {
+            case .created(let id, let m):
+                activeSessionID = id
+                mux = m
+                ephemeralOneShot = true
+            case .capacityExhausted:
+                return RoutedResponse(
+                    status: 503,
+                    headers: [
+                        ("Content-Type", "application/json"),
+                        ("Retry-After", "2"),
+                        ("Cache-Control", "no-store"),
+                    ],
+                    body: Data(#"{"error":"too_many_active_sessions"}"#.utf8)
+                )
+            }
         }
 
         let reply = await mux.handleMessage(message)
         if ephemeralOneShot {
             _ = await store.removeSession(activeSessionID)
+        } else {
+            await store.endRequest(for: activeSessionID)
         }
 
         // JSON-RPC Notification（notifications/initialized 等）は 202 Accepted を返す
@@ -651,7 +761,59 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         case 405: return "Method Not Allowed"
         case 413: return "Payload Too Large"
         case 431: return "Request Header Fields Too Large"
+        case 503: return "Service Unavailable"
         default: return "Error"
         }
+    }
+
+    static func formatSocketAddress(_ storage: inout sockaddr_storage) -> String? {
+        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        if storage.ss_family == sa_family_t(AF_INET) {
+            return withUnsafePointer(to: &storage) { rawPtr in
+                rawPtr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sinPtr in
+                    var addr = sinPtr.pointee.sin_addr
+                    guard inet_ntop(AF_INET, &addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                        return nil
+                    }
+                    let bytes = buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+                    return String(decoding: bytes, as: UTF8.self)
+                }
+            }
+        }
+        if storage.ss_family == sa_family_t(AF_INET6) {
+            return withUnsafePointer(to: &storage) { rawPtr in
+                rawPtr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6Ptr in
+                    var addr = sin6Ptr.pointee.sin6_addr
+                    guard inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                        return nil
+                    }
+                    let bytes = buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+                    return String(decoding: bytes, as: UTF8.self)
+                }
+            }
+        }
+        return nil
+    }
+
+    static func extractRemoteAddress(
+        from headers: [(name: String, value: String)],
+        peerAddress: String?
+    ) -> String {
+        let isLoopbackPeer = (peerAddress == nil || peerAddress == "127.0.0.1" || peerAddress == "::1")
+        if isLoopbackPeer {
+            if let cfIP = headers.first(where: { $0.name.lowercased() == "cf-connecting-ip" })?.value,
+               let clean = ClientActivityRegistry.sanitize(cfIP, maxLength: 64) {
+                return clean
+            }
+            if let xff = headers.first(where: { $0.name.lowercased() == "x-forwarded-for" })?.value,
+               let firstIP = xff.split(separator: ",").first,
+               let clean = ClientActivityRegistry.sanitize(String(firstIP), maxLength: 64) {
+                return clean
+            }
+        }
+        if let peerAddress, let cleanPeer = ClientActivityRegistry.sanitize(peerAddress, maxLength: 64) {
+            return cleanPeer
+        }
+        return "127.0.0.1"
     }
 }

@@ -23,8 +23,11 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
     private var statusItem: NSStatusItem?
     private var setupWindow: NSWindow?
     private var viewModel: OnboardingViewModel?
+    private weak var openMenu: NSMenu?
     private var lastObservedHTTPHealthy: Bool
     private var lastObservedAgentRunning: Bool
+    private var lastObservedClients: [ClientConnectionInfo] = []
+    private var activityMonitorTask: Task<Void, Never>?
     private var lockFD: Int32
     private var signalSources: [DispatchSourceSignal] = []
 
@@ -187,6 +190,7 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupStatusItem()
         installSignalHandlers()
+        startActivityMonitor()
 
         DistributedNotificationCenter.default().addObserver(
             self,
@@ -231,6 +235,8 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        activityMonitorTask?.cancel()
+        activityMonitorTask = nil
         let readyPath = Self.readyObserverFilePath()
         if let text = try? String(contentsOfFile: readyPath, encoding: .utf8),
            text.trimmingCharacters(in: .whitespacesAndNewlines) == String(getpid())
@@ -265,7 +271,43 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
         self.statusItem = item
     }
 
+    private func startActivityMonitor() {
+        activityMonitorTask?.cancel()
+        activityMonitorTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let clients = await Task.detached(priority: .utility) {
+                    ClientActivityRegistry.shared.listActiveClients()
+                }.value
+                if Task.isCancelled { break }
+                await MainActor.run {
+                    guard let self else { return }
+                    let changed = (self.lastObservedClients != clients)
+                    self.lastObservedClients = clients
+                    self.updateStatusItemBadge(clients: clients)
+                    if changed, let menu = self.openMenu {
+                        self.rebuildMenu(menu)
+                    }
+                }
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
+    }
+
+    private func updateStatusItemBadge(clients: [ClientConnectionInfo]) {
+        guard let button = statusItem?.button else { return }
+        if clients.isEmpty {
+            button.title = ""
+        } else if clients.contains(where: { $0.activeToolName != nil }) {
+            button.title = " ⚡\(clients.count)"
+        } else {
+            button.title = " \(clients.count)"
+        }
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
+        self.openMenu = menu
+        lastObservedClients = ClientActivityRegistry.shared.listActiveClients()
+        updateStatusItemBadge(clients: lastObservedClients)
         rebuildMenu(menu)
         let label = launchAgentLabel
         let inProcess = (httpServer != nil)
@@ -289,12 +331,21 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
             }
             let changed = (self.lastObservedHTTPHealthy != snap.httpHealthy)
                 || (self.lastObservedAgentRunning != agentRunning)
+                || (self.lastObservedClients != snap.activeClients)
             self.lastObservedHTTPHealthy = snap.httpHealthy
             self.lastObservedAgentRunning = agentRunning
-            if changed {
+            self.lastObservedClients = snap.activeClients
+            self.updateStatusItemBadge(clients: snap.activeClients)
+            if changed, self.openMenu === menu {
                 self.rebuildMenu(menu)
             }
             self.applySnapshotToStatusTooltip(snap)
+        }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        if self.openMenu === menu {
+            self.openMenu = nil
         }
     }
 
@@ -302,7 +353,15 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
         let httpPart = snap.httpHealthy ? "HTTP稼働中 (:\(httpPort))" : "ローカル待機"
         let axPart = snap.bridgeAXTrusted ? "AX:OK" : "AX:未許可"
         let scrPart = snap.bridgeScreenRecording ? "画面収録:OK" : "画面収録:メインのみ"
-        statusItem?.button?.toolTip = "CuaSkyBridge \(snap.bridgeVersion) — \(httpPart) / \(axPart) / \(scrPart)"
+        let clientPart: String
+        if snap.activeClients.isEmpty {
+            clientPart = "接続: 0件"
+        } else {
+            let names = snap.activeClients.prefix(2).map(\.clientName).joined(separator: ", ")
+            let suffix = snap.activeClients.count > 2 ? " ほか\(snap.activeClients.count - 2)件" : ""
+            clientPart = "接続: \(snap.activeClients.count)件 (\(names)\(suffix))"
+        }
+        statusItem?.button?.toolTip = "CuaSkyBridge \(snap.bridgeVersion) — \(httpPart) / \(axPart) / \(scrPart) / \(clientPart)"
     }
 
     private func rebuildMenu(_ menu: NSMenu) {
@@ -368,6 +427,40 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
         scrItem.target = self
         scrItem.isEnabled = !scrOK
         menu.addItem(scrItem)
+
+        menu.addItem(.separator())
+
+        let clientsHeader = NSMenuItem(
+            title: "📡 接続中クライアント (\(lastObservedClients.count)件)",
+            action: nil,
+            keyEquivalent: ""
+        )
+        clientsHeader.isEnabled = false
+        menu.addItem(clientsHeader)
+
+        if lastObservedClients.isEmpty {
+            let emptyItem = NSMenuItem(title: "  接続中のクライアントはありません", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            menu.addItem(emptyItem)
+        } else {
+            for client in lastObservedClients.prefix(6) {
+                let badge = client.transport.uppercased()
+                let origin = client.remoteAddress ?? client.parentProcessName ?? "pid \(client.ownerPID)"
+                let line = "  [\(badge)] \(client.clientName) (\(origin)) — \(client.statusSummary())"
+                let clientItem = NSMenuItem(title: line, action: nil, keyEquivalent: "")
+                clientItem.isEnabled = false
+                menu.addItem(clientItem)
+            }
+            if lastObservedClients.count > 6 {
+                let moreItem = NSMenuItem(
+                    title: "  … ほか \(lastObservedClients.count - 6) 件",
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                moreItem.isEnabled = false
+                menu.addItem(moreItem)
+            }
+        }
 
         menu.addItem(.separator())
 

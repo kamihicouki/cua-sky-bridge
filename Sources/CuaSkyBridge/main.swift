@@ -216,6 +216,7 @@ struct CuaSkyBridgeCLI {
 
         print("cua-sky-bridge \(snap.bridgeVersion)")
         print("  cua-driver:        \(snap.cuaExecutable ? "✅" : "❌") \(snap.cuaBin) (\(snap.cuaVersion))")
+        print("  Existing Profile:  \(snap.cuaExistingProfileGranted ? "✅ --grant existing-profile" : "⚠️ not granted")")
         print("  SkyLight Spaces:   \(snap.spaceEnumSupported ? "✅" : "❌") (active_space_id=\(snap.activeSpaceID.map(String.init) ?? "unknown"))")
         print("  AX RemoteToken:    \(snap.remoteTokenSupported ? "✅" : "❌")")
         print("  Bridge AX TCC:     \(snap.bridgeAXTrusted ? "✅ on" : "⚠️ off (CuaDriver.app fallback active; grant CuaSkyBridge.app for off-Space native AX)")")
@@ -226,6 +227,11 @@ struct CuaSkyBridgeCLI {
         print("  Active Displays:   \(snap.displays.count)")
         for d in snap.displays {
             print("    - display_id=\(d.displayID) main=\(d.isMain) bounds=(\(Int(d.x)),\(Int(d.y)),\(Int(d.width))x\(Int(d.height))) scale=\(d.scaleFactor) current_space=\(d.currentSpaceID.map(String.init) ?? "?")")
+        }
+        print("  Active Clients:    \(snap.activeClients.count)")
+        for client in snap.activeClients {
+            let source = client.remoteAddress ?? client.parentProcessName ?? "pid \(client.ownerPID)"
+            print("    - [\(client.transport)] \(client.clientName) (\(source)) — \(client.statusSummary())")
         }
     }
 
