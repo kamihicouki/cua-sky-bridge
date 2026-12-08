@@ -39,7 +39,7 @@ struct ClientActivityRegistryTests {
             elif method == "tools/call":
                 tname = msg.get("params", {}).get("name")
                 if tname == "slow_tool":
-                    time.sleep(0.35)
+                    time.sleep(0.8)
                 resp = {
                     "jsonrpc": "2.0",
                     "id": mid,
@@ -258,6 +258,8 @@ struct ClientActivityRegistryTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let scriptURL = try makeMockUpstreamScript(in: dir)
         let registry = ClientActivityRegistry(stateFileURL: dir.appendingPathComponent("active_clients.json"))
+        let access = AccessControlService(policyFileURL: dir.appendingPathComponent("policy.json"))
+        let audit = AuditLogStore(logFileURL: dir.appendingPathComponent("audit.jsonl"), maxEntries: 20)
         let token = "test_token_value_1234567890_ABCDEFGHIJ"
 
         let serverA = HTTPBridgeServer(
@@ -267,8 +269,10 @@ struct ClientActivityRegistryTests {
             cuaBin: "/usr/bin/python3",
             cuaArgs: [scriptURL.path],
             activityRegistry: registry,
-            idleTTL: 0.12,
-            pruneInterval: 0.04
+            accessControl: access,
+            auditLog: audit,
+            idleTTL: 0.35,
+            pruneInterval: 0.05
         )
         let serverB = HTTPBridgeServer(
             host: "127.0.0.1",
@@ -277,6 +281,8 @@ struct ClientActivityRegistryTests {
             cuaBin: "/usr/bin/python3",
             cuaArgs: [scriptURL.path],
             activityRegistry: registry,
+            accessControl: access,
+            auditLog: audit,
             idleTTL: 10.0,
             pruneInterval: 5.0
         )
@@ -304,7 +310,7 @@ struct ClientActivityRegistryTests {
         let sidB = (respB as! HTTPURLResponse).value(forHTTPHeaderField: "Mcp-Session-Id") ?? ""
         #expect(!sidB.isEmpty)
 
-        // A にセッション作成し、idleTTL(0.12s) を超える slow_tool(0.35s) を実行
+        // A にセッション作成し、idleTTL(0.35s) を超える slow_tool(0.8s) を実行
         let (_, respA) = try await session.data(for: makeReq(urlA, body: #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"client-a"}}}"#))
         let sidA = (respA as! HTTPURLResponse).value(forHTTPHeaderField: "Mcp-Session-Id") ?? ""
         let (slowData, slowResp) = try await session.data(for: makeReq(urlA, sid: sidA, body: #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slow_tool","arguments":{}}}"#))
@@ -312,8 +318,8 @@ struct ClientActivityRegistryTests {
         let slowJSON = try JSONValue.parse(data: slowData)
         #expect(slowJSON["error"] == nil)
 
-        // 完了後 0.25s 待てば定期回収で A のセッションだけ掃除される（B は残る）
-        try await Task.sleep(for: .milliseconds(250))
+        // 完了後 0.55s 待てば定期回収で A のセッションだけ掃除される（B は残る）
+        try await Task.sleep(for: .milliseconds(550))
         var clients = registry.listActiveClients()
         #expect(clients.map(\.clientName) == ["client-b"])
 

@@ -19,6 +19,7 @@ public struct BridgeStatusSnapshot: Sendable, Equatable {
     public let httpHealthy: Bool
     public let cuaExistingProfileGranted: Bool
     public let activeClients: [ClientConnectionInfo]
+    public let stagedWindowCount: Int
 
     public init(
         bridgeVersion: String,
@@ -35,7 +36,8 @@ public struct BridgeStatusSnapshot: Sendable, Equatable {
         httpPort: UInt16?,
         httpHealthy: Bool,
         cuaExistingProfileGranted: Bool = false,
-        activeClients: [ClientConnectionInfo] = []
+        activeClients: [ClientConnectionInfo] = [],
+        stagedWindowCount: Int = 0
     ) {
         self.bridgeVersion = bridgeVersion
         self.cuaBin = cuaBin
@@ -52,6 +54,7 @@ public struct BridgeStatusSnapshot: Sendable, Equatable {
         self.httpHealthy = httpHealthy
         self.cuaExistingProfileGranted = cuaExistingProfileGranted
         self.activeClients = activeClients
+        self.stagedWindowCount = stagedWindowCount
     }
 
     /// すべての権限とコンポーネントが揃っているか
@@ -83,6 +86,7 @@ public struct BridgeStatusSnapshot: Sendable, Equatable {
             ]),
             "displays": .array(displays.map { $0.toJSON() }),
             "active_clients": .array(activeClients.map { $0.toJSON() }),
+            "staged_window_count": .int(Int64(stagedWindowCount)),
         ])
     }
 }
@@ -97,7 +101,8 @@ public enum BridgeDiagnostics {
         cachedCuaVersion: String? = nil,
         cachedExistingProfileGranted: Bool? = nil,
         skyLight: SkyLightBridge = .shared,
-        activityRegistry: ClientActivityRegistry = .shared
+        activityRegistry: ClientActivityRegistry = .shared,
+        workspace: WorkspaceSessionService = .shared
     ) async -> BridgeStatusSnapshot {
         let cuaExists = FileManager.default.isExecutableFile(atPath: cuaBin)
         let cuaVersion: String
@@ -123,6 +128,7 @@ public enum BridgeDiagnostics {
         let axTrusted = AXIsProcessTrusted()
         let screenOK = CGPreflightScreenCaptureAccess()
         let clients = activityRegistry.listActiveClients()
+        let stagedCount = await workspace.listStagedWindows().count
 
         let httpHealthy: Bool
         if let direct = inProcessHTTPHealthy {
@@ -148,7 +154,8 @@ public enum BridgeDiagnostics {
             httpPort: httpPort,
             httpHealthy: httpHealthy,
             cuaExistingProfileGranted: existingProfileGranted,
-            activeClients: clients
+            activeClients: clients,
+            stagedWindowCount: stagedCount
         )
     }
 

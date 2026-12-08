@@ -9,8 +9,13 @@ public enum DisplayCaptureService {
     public static func execute(
         arguments: JSONValue,
         upstream: UpstreamCaller,
-        skyLight: SkyLightBridge = .shared
+        skyLight: SkyLightBridge = .shared,
+        isAborted: (@Sendable () -> BridgeExecutionAbort?)? = nil,
+        screenCaptureGrantedOverride: Bool? = nil
     ) async -> JSONValue {
+        if let abort = isAborted?() {
+            return abort.toToolResult()
+        }
         let format = (arguments["format"]?.stringValue ?? "jpeg").lowercased()
         guard format == "jpeg" || format == "png" else {
             return JSONRPC.toolResult(
@@ -25,13 +30,26 @@ public enum DisplayCaptureService {
         let session = arguments["session"]?.stringValue
 
         var virtualIDs: Set<UInt32> = []
-        if let adResp = try? await upstream.callTool(name: "agent_display", arguments: .object(["action": .string("list")])),
-           let arr = adResp["structuredContent"]?["displays"]?.arrayValue {
+        let adResp: JSONValue?
+        do {
+            adResp = try await upstream.callTool(name: "agent_display", arguments: .object(["action": .string("list")]))
+        } catch let err as UpstreamError {
+            if let abort = err.toAbort(using: isAborted) {
+                return abort.toToolResult()
+            }
+            adResp = nil
+        } catch {
+            adResp = nil
+        }
+        if let adResp, let arr = adResp["structuredContent"]?["displays"]?.arrayValue {
             for item in arr {
                 if let rawID = item["display_id"]?.intValue, let did = UInt32(exactly: rawID) {
                     virtualIDs.insert(did)
                 }
             }
+        }
+        if let abort = isAborted?() {
+            return abort.toToolResult()
         }
         let displays = TopologyService.collectDisplays(virtualDisplayIDs: virtualIDs, skyLight: skyLight)
         guard !displays.isEmpty else {
@@ -93,10 +111,14 @@ public enum DisplayCaptureService {
         let cgImage: CGImage
         var fallbackVia: String? = nil
 
-        if CGPreflightScreenCaptureAccess() {
+        let hasScreenRecording = screenCaptureGrantedOverride ?? CGPreflightScreenCaptureAccess()
+        if hasScreenRecording {
             do {
                 cgImage = try await captureCGImage(for: display)
             } catch {
+                if let abort = isAborted?() {
+                    return abort.toToolResult()
+                }
                 return JSONRPC.toolResult(
                     text: "Failed to capture display \(display.displayID): \(error)",
                     structuredContent: .object([
@@ -116,7 +138,25 @@ public enum DisplayCaptureService {
                     upstream: upstream
                 )
                 fallbackVia = "cua-driver"
+            } catch let err as UpstreamError {
+                if let abort = err.toAbort(using: isAborted) {
+                    return abort.toToolResult()
+                }
+                if let abort = isAborted?() {
+                    return abort.toToolResult()
+                }
+                return JSONRPC.toolResult(
+                    text: "Upstream fallback capture failed: \(err)",
+                    structuredContent: .object([
+                        "code": .string("capture_failed"),
+                        "display_id": .int(Int64(display.displayID)),
+                    ]),
+                    isError: true
+                )
             } catch {
+                if let abort = isAborted?() {
+                    return abort.toToolResult()
+                }
                 return JSONRPC.toolResult(
                     text: "Upstream fallback capture failed: \(error)",
                     structuredContent: .object([
@@ -151,6 +191,11 @@ public enum DisplayCaptureService {
             )
         }
 
+        // 非同期ネイティブキャプチャ／エンコード中に緊急停止・切断・ブロックされた場合は画像返却とファイル保存を抑止する
+        if let abort = isAborted?() {
+            return abort.toToolResult()
+        }
+
         let pppX = encoded.width > 0 ? display.width / Double(encoded.width) : 1.0
         let pppY = encoded.height > 0 ? display.height / Double(encoded.height) : 1.0
 
@@ -176,6 +221,9 @@ public enum DisplayCaptureService {
         }
 
         if let outFile, !outFile.isEmpty {
+            if let abort = isAborted?() {
+                return abort.toToolResult()
+            }
             let expanded = (outFile as NSString).expandingTildeInPath
             let url = URL(fileURLWithPath: expanded)
             do {

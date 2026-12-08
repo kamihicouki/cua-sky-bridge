@@ -155,6 +155,12 @@ struct CuaSkyBridgeCLI {
             }
             exit(exitCode)
 
+        case "clients":
+            let exitCode = runAsyncAndWait {
+                await runClientsCommand(args: rest)
+            }
+            exit(exitCode)
+
         default:
             fputs("不明なサブコマンド: \(cmd)\n", stderr)
             printUsage()
@@ -231,8 +237,180 @@ struct CuaSkyBridgeCLI {
         print("  Active Clients:    \(snap.activeClients.count)")
         for client in snap.activeClients {
             let source = client.remoteAddress ?? client.parentProcessName ?? "pid \(client.ownerPID)"
-            print("    - [\(client.transport)] \(client.clientName) (\(source)) — \(client.statusSummary())")
+            print("    - [\(client.transport)] \(client.clientName) (\(source)) [\(client.clientKey)] — \(client.statusSummary())")
         }
+    }
+
+    private static func runClientsCommand(args: [String]) async -> Int32 {
+        let access = AccessControlService.shared
+        let registry = ClientActivityRegistry.shared
+        let asJSON = args.contains("--json")
+        let readOnlyFlag = args.contains("--readonly")
+        let filtered = args.filter { $0 != "--json" && $0 != "--readonly" }
+
+        if let sub = filtered.first {
+            do {
+                switch sub {
+                case "token-create":
+                    guard filtered.count >= 2 else {
+                        fputs("USAGE: cua-sky-bridge clients token-create <label> [--readonly] [--json]\n", stderr)
+                        return 1
+                    }
+                    let label = filtered[1]
+                    let initialDecision: ClientDecision = readOnlyFlag ? .readOnly : .allow
+                    let issued = try access.issueClientToken(label: label, decision: initialDecision)
+                    if asJSON {
+                        let out: JSONValue = .object([
+                            "token": .string(issued.token),
+                            "token_id": .string(issued.record.tokenID),
+                            "client_key": .string(issued.record.clientKey),
+                            "label": .string(issued.record.label),
+                            "decision": .string(initialDecision.rawValue),
+                        ])
+                        print((try? out.serializedString(prettyPrinted: true)) ?? "{}")
+                    } else {
+                        print("Issued client token (再表示不可のため安全に保管してください):")
+                        print("  label:      \(issued.record.label)")
+                        print("  token_id:   \(issued.record.tokenID)")
+                        print("  client_key: \(issued.record.clientKey)")
+                        print("  decision:   \(initialDecision.rawValue)")
+                        print("  token:      \(issued.token)")
+                    }
+                    return 0
+
+                case "token-revoke":
+                    guard filtered.count >= 2 else {
+                        fputs("USAGE: cua-sky-bridge clients token-revoke <token_id>\n", stderr)
+                        return 1
+                    }
+                    let tid = filtered[1]
+                    _ = try access.revokeClientToken(tokenID: tid)
+                    let targetKey = "http-token:\(tid)"
+                    for c in registry.listActiveClients() where c.clientKey == targetKey {
+                        try access.requestSessionDisconnect(sessionID: c.id)
+                    }
+                    print("Revoked token \(tid) (\(targetKey))")
+                    return 0
+
+                case "allow", "readonly", "deny":
+                    guard filtered.count >= 2 else {
+                        fputs("USAGE: cua-sky-bridge clients \(sub) <client_key>\n", stderr)
+                        return 1
+                    }
+                    let key = filtered[1]
+                    let decision: ClientDecision = (sub == "allow") ? .allow : (sub == "readonly" ? .readOnly : .deny)
+                    let transport = key.split(separator: ":").first.map(String.init) ?? "mcp"
+                    _ = try access.setClientRule(
+                        clientKey: key,
+                        transport: transport,
+                        displayName: key,
+                        decision: decision,
+                        note: "CLI から設定"
+                    )
+                    if decision == .deny {
+                        for c in registry.listActiveClients() where c.clientKey == key {
+                            try access.requestSessionDisconnect(sessionID: c.id)
+                        }
+                    }
+                    print("Updated \(key) -> \(decision.rawValue)")
+                    return 0
+
+                case "remove":
+                    guard filtered.count >= 2 else {
+                        fputs("USAGE: cua-sky-bridge clients remove <client_key>\n", stderr)
+                        return 1
+                    }
+                    _ = try access.removeClientRule(clientKey: filtered[1])
+                    print("Removed rule for \(filtered[1])")
+                    return 0
+
+                case "disconnect":
+                    guard filtered.count >= 2 else {
+                        fputs("USAGE: cua-sky-bridge clients disconnect <session_id>\n", stderr)
+                        return 1
+                    }
+                    try access.requestSessionDisconnect(sessionID: filtered[1])
+                    print("Requested disconnect for session \(filtered[1])")
+                    return 0
+
+                case "mode":
+                    guard filtered.count >= 2, let m = GlobalExecutionMode(rawValue: filtered[1] == "readonly" ? "read_only" : filtered[1]) else {
+                        fputs("USAGE: cua-sky-bridge clients mode <normal|readonly|paused>\n", stderr)
+                        return 1
+                    }
+                    _ = try access.setGlobalExecutionMode(m)
+                    print("Execution mode -> \(m.rawValue)")
+                    return 0
+
+                case "policy":
+                    guard filtered.count >= 2 else {
+                        fputs("USAGE: cua-sky-bridge clients policy <open|approval>\n", stderr)
+                        return 1
+                    }
+                    let nextMode: AccessMode
+                    switch filtered[1] {
+                    case "open", "allow_by_default": nextMode = .allowByDefault
+                    case "approval", "approval_required": nextMode = .approvalRequired
+                    default:
+                        fputs("ERROR: 不明なポリシー: \(filtered[1])\n", stderr)
+                        return 1
+                    }
+                    let active = registry.listActiveClients()
+                    _ = try access.setAccessMode(nextMode, autoAllowClients: active)
+                    print("Access mode -> \(nextMode.rawValue)")
+                    return 0
+
+                case "restore-windows":
+                    let res = await WorkspaceSessionService.shared.restoreAllStagedWindows()
+                    print("Restored windows: ok=\(res.restored), failed=\(res.failed)")
+                    return 0
+
+                default:
+                    fputs("不明な clients サブコマンド: \(sub)\n", stderr)
+                    return 1
+                }
+            } catch {
+                fputs("ERROR: \(error)\n", stderr)
+                return 1
+            }
+        }
+
+        let policy = access.currentState()
+        let active = registry.listActiveClients()
+        let logs = AuditLogStore.shared.recentEntries(limit: 10)
+        let staged = await WorkspaceSessionService.shared.listStagedWindows()
+
+        if asJSON {
+            let obj: JSONValue = .object([
+                "policy": policy.toJSON(),
+                "active_clients": .array(active.map { $0.toJSON() }),
+                "recent_audit_logs": .array(logs.map { $0.toJSON() }),
+                "staged_window_count": .int(Int64(staged.count)),
+            ])
+            print((try? obj.serializedString(prettyPrinted: true)) ?? "{}")
+            return 0
+        }
+
+        print("Access Policy:   mode=\(policy.accessMode.rawValue), execution=\(policy.globalExecutionMode.rawValue)")
+        print("Staged Windows:  \(staged.count)")
+        print("Active Clients:  \(active.count)")
+        for c in active {
+            let src = c.remoteAddress ?? c.parentProcessName ?? "pid \(c.ownerPID)"
+            print("  - \(c.id) | [\(c.transport)] \(c.clientName) (\(src)) key=\(c.clientKey) | \(c.statusSummary())")
+        }
+        print("Access Rules:    \(policy.sortedRules.count)")
+        for r in policy.sortedRules {
+            print("  - \(r.clientKey) => \(r.decision.rawValue) (\(r.displayName))")
+        }
+        print("Client Tokens:   \(policy.clientTokens.count)")
+        for t in policy.clientTokens {
+            print("  - \(t.tokenID) | \(t.label) (\(t.clientKey))")
+        }
+        print("Recent Logs:     \(logs.count)")
+        for e in logs {
+            print("  - [\(e.outcome)] \(e.clientName) -> \(e.toolName) (\(e.durationMs)ms)")
+        }
+        return 0
     }
 
     private static func parseOption(_ flag: String, in args: [String]) -> String? {
@@ -266,6 +444,7 @@ struct CuaSkyBridgeCLI {
           cua-sky-bridge mcp [--cua-bin <path>]
           cua-sky-bridge serve-http [--host 127.0.0.1] [--port 8766] --token-file <path> [--cua-bin <path>] [--menubar] [--launchagent-label <label>]
           cua-sky-bridge doctor [--cua-bin <path>] [--http-port <port>] [--json]
+          cua-sky-bridge clients [--json | token-create <label> [--readonly] | token-revoke <token_id> | allow|readonly|deny|remove <key> | disconnect <sid> | mode <normal|readonly|paused> | policy <open|approval> | restore-windows]
           cua-sky-bridge --version
         """)
     }

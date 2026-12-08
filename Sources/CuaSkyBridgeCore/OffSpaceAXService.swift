@@ -27,8 +27,12 @@ public actor OffSpaceAXService {
     public func execute(
         arguments: JSONValue,
         upstream: UpstreamCaller,
-        skyLight: SkyLightBridge = .shared
+        skyLight: SkyLightBridge = .shared,
+        isAborted: (@Sendable () -> BridgeExecutionAbort?)? = nil
     ) async -> JSONValue {
+        if let abort = isAborted?() {
+            return abort.toToolResult()
+        }
         guard AXIsProcessTrusted() else {
             return JSONRPC.toolResult(
                 text: "Accessibility permission is not granted to CuaSkyBridge. Grant Accessibility to CuaSkyBridge.app in System Settings > Privacy & Security > Accessibility. For browsers (Chrome/Edge/Brave), you can still use cua-driver's get_browser_state without this permission, or use cua_sky_workspace to stage windows onto a virtual display.",
@@ -70,12 +74,25 @@ public actor OffSpaceAXService {
                 windowID: windowID,
                 arguments: arguments,
                 upstream: upstream,
-                skyLight: skyLight
+                skyLight: skyLight,
+                isAborted: isAborted
             )
         case "perform":
-            return handlePerform(pid: pid, windowID: windowID, arguments: arguments, skyLight: skyLight)
+            return handlePerform(
+                pid: pid,
+                windowID: windowID,
+                arguments: arguments,
+                skyLight: skyLight,
+                isAborted: isAborted
+            )
         case "set_value":
-            return handleSetValue(pid: pid, windowID: windowID, arguments: arguments, skyLight: skyLight)
+            return handleSetValue(
+                pid: pid,
+                windowID: windowID,
+                arguments: arguments,
+                skyLight: skyLight,
+                isAborted: isAborted
+            )
         default:
             return JSONRPC.toolResult(
                 text: "Unsupported action '\(action)'. Use 'inspect', 'perform', or 'set_value'.",
@@ -92,8 +109,12 @@ public actor OffSpaceAXService {
         windowID: CGWindowID,
         arguments: JSONValue,
         upstream: UpstreamCaller,
-        skyLight: SkyLightBridge
+        skyLight: SkyLightBridge,
+        isAborted: (@Sendable () -> BridgeExecutionAbort?)?
     ) async -> JSONValue {
+        if let abort = isAborted?() {
+            return abort.toToolResult()
+        }
         let maxDepth = min(max(arguments["max_depth"]?.intValue ?? 12, 1), 25)
         let maxElements = min(max(arguments["max_elements"]?.intValue ?? 200, 1), 1000)
         let maxScanID = UInt64(min(max(arguments["max_scan_id"]?.intValue ?? 2048, 64), 8192))
@@ -140,15 +161,31 @@ public actor OffSpaceAXService {
 
         var extraContent: [JSONValue] = []
         if includeScreenshot {
-            if let gwResp = try? await upstream.callTool(
-                name: "get_window_state",
-                arguments: .object([
-                    "pid": .int(Int64(pid)),
-                    "window_id": .int(Int64(windowID)),
-                    "include_accessibility_tree": .bool(false),
-                ])
-            ),
-               let contentArr = gwResp["content"]?.arrayValue {
+            if let abort = isAborted?() {
+                return abort.toToolResult()
+            }
+            let gwResp: JSONValue?
+            do {
+                gwResp = try await upstream.callTool(
+                    name: "get_window_state",
+                    arguments: .object([
+                        "pid": .int(Int64(pid)),
+                        "window_id": .int(Int64(windowID)),
+                        "include_accessibility_tree": .bool(false),
+                    ])
+                )
+            } catch let err as UpstreamError {
+                if let abort = err.toAbort(using: isAborted) {
+                    return abort.toToolResult()
+                }
+                gwResp = nil
+            } catch {
+                gwResp = nil
+            }
+            if let abort = isAborted?() {
+                return abort.toToolResult()
+            }
+            if let gwResp, let contentArr = gwResp["content"]?.arrayValue {
                 for item in contentArr where item["type"]?.stringValue == "image" {
                     extraContent.append(item)
                 }
@@ -180,8 +217,12 @@ public actor OffSpaceAXService {
         pid: Int32,
         windowID: CGWindowID,
         arguments: JSONValue,
-        skyLight: SkyLightBridge
+        skyLight: SkyLightBridge,
+        isAborted: (@Sendable () -> BridgeExecutionAbort?)?
     ) -> JSONValue {
+        if let abort = isAborted?() {
+            return abort.toToolResult()
+        }
         guard let elementRef = arguments["element_token"]?.stringValue ?? arguments["element_id"]?.stringValue else {
             return JSONRPC.toolResult(
                 text: "Missing 'element_token' (e.g. 'ax00000001:3') from inspect.",
@@ -212,6 +253,10 @@ public actor OffSpaceAXService {
             )
         }
 
+        // AX 副作用実行直前に緊急停止・切断・ブロックを再確認する（Actor 待ち中に状態変化した場合も実行させない）
+        if let abort = isAborted?() {
+            return abort.toToolResult()
+        }
         let err = AXUIElementPerformAction(targetElem, axAction as CFString)
         let observedValue = stringAttribute(targetElem, kAXValueAttribute)
         let ok = (err == .success)
@@ -234,8 +279,12 @@ public actor OffSpaceAXService {
         pid: Int32,
         windowID: CGWindowID,
         arguments: JSONValue,
-        skyLight: SkyLightBridge
+        skyLight: SkyLightBridge,
+        isAborted: (@Sendable () -> BridgeExecutionAbort?)?
     ) -> JSONValue {
+        if let abort = isAborted?() {
+            return abort.toToolResult()
+        }
         guard let elementRef = arguments["element_token"]?.stringValue ?? arguments["element_id"]?.stringValue,
               let newValue = arguments["value"]?.stringValue else {
             return JSONRPC.toolResult(
@@ -265,6 +314,10 @@ public actor OffSpaceAXService {
             )
         }
 
+        // AX 値設定直前に緊急停止・切断・ブロックを再確認する
+        if let abort = isAborted?() {
+            return abort.toToolResult()
+        }
         let err = AXUIElementSetAttributeValue(targetElem, kAXValueAttribute as CFString, newValue as CFTypeRef)
         let observed = stringAttribute(targetElem, kAXValueAttribute)
         let verified = (err == .success && observed == newValue)
@@ -284,6 +337,41 @@ public actor OffSpaceAXService {
     }
 
     // MARK: - Window / Element Resolution
+
+    /// 別 Space のウィンドウも含めて位置・サイズを復元する（AXWindows + RemoteToken フォールバック共有）
+    public func setWindowFrame(
+        pid: Int32,
+        windowID: CGWindowID,
+        x: Double,
+        y: Double,
+        width: Double,
+        height: Double,
+        maxScanID: UInt64 = 1600,
+        skyLight: SkyLightBridge = .shared
+    ) -> Bool {
+        guard let (targetWin, _) = resolveWindowElement(
+            pid: pid,
+            windowID: windowID,
+            maxScanID: maxScanID,
+            skyLight: skyLight
+        ) else {
+            return false
+        }
+
+        var pt = CGPoint(x: x, y: y)
+        var sz = CGSize(width: width, height: height)
+        guard let posVal = AXValueCreate(.cgPoint, &pt),
+              AXUIElementSetAttributeValue(targetWin, kAXPositionAttribute as CFString, posVal) == .success
+        else {
+            return false
+        }
+        guard let sizeVal = AXValueCreate(.cgSize, &sz),
+              AXUIElementSetAttributeValue(targetWin, kAXSizeAttribute as CFString, sizeVal) == .success
+        else {
+            return false
+        }
+        return true
+    }
 
     private func cacheKey(pid: Int32, windowID: CGWindowID) -> String {
         "\(pid):\(windowID)"

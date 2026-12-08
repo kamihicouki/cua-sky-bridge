@@ -8,6 +8,10 @@
   <array>
     <string>io.github.kamihicouki.cua-sky-bridge</string>
   </array>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>io.github.kamihicouki.cua-sky-bridge</string>
+  </array>
   <key>ProgramArguments</key>
   <array>
     <string>/Users/YOUR_USER/Applications/CuaSkyBridge.app/Contents/MacOS/cua-sky-bridge</string>

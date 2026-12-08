@@ -20,6 +20,28 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
     private let httpServer: HTTPBridgeServer?
     private let showWindowOnLaunch: Bool
 
+    private final class MenuActionPayload: NSObject {
+        let sessionID: String?
+        let clientKey: String
+        let transport: String
+        let displayName: String
+        let remoteAddress: String?
+
+        init(
+            sessionID: String? = nil,
+            clientKey: String,
+            transport: String,
+            displayName: String,
+            remoteAddress: String? = nil
+        ) {
+            self.sessionID = sessionID
+            self.clientKey = clientKey
+            self.transport = transport
+            self.displayName = displayName
+            self.remoteAddress = remoteAddress
+        }
+    }
+
     private var statusItem: NSStatusItem?
     private var setupWindow: NSWindow?
     private var viewModel: OnboardingViewModel?
@@ -27,6 +49,8 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
     private var lastObservedHTTPHealthy: Bool
     private var lastObservedAgentRunning: Bool
     private var lastObservedClients: [ClientConnectionInfo] = []
+    private var lastObservedPolicy: AccessPolicyState = AccessControlService.shared.currentState()
+    private var lastObservedStagedCount: Int = 0
     private var activityMonitorTask: Task<Void, Never>?
     private var lockFD: Int32
     private var signalSources: [DispatchSourceSignal] = []
@@ -275,15 +299,22 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
         activityMonitorTask?.cancel()
         activityMonitorTask = Task { [weak self] in
             while !Task.isCancelled {
-                let clients = await Task.detached(priority: .utility) {
-                    ClientActivityRegistry.shared.listActiveClients()
+                let (clients, policy, stagedCount) = await Task.detached(priority: .utility) {
+                    let c = ClientActivityRegistry.shared.listActiveClients()
+                    let p = AccessControlService.shared.currentState()
+                    let s = await WorkspaceSessionService.shared.listStagedWindows().count
+                    return (c, p, s)
                 }.value
                 if Task.isCancelled { break }
                 await MainActor.run {
                     guard let self else { return }
                     let changed = (self.lastObservedClients != clients)
+                        || (self.lastObservedPolicy != policy)
+                        || (self.lastObservedStagedCount != stagedCount)
                     self.lastObservedClients = clients
-                    self.updateStatusItemBadge(clients: clients)
+                    self.lastObservedPolicy = policy
+                    self.lastObservedStagedCount = stagedCount
+                    self.updateStatusItemBadge(clients: clients, policy: policy)
                     if changed, let menu = self.openMenu {
                         self.rebuildMenu(menu)
                     }
@@ -293,21 +324,28 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
         }
     }
 
-    private func updateStatusItemBadge(clients: [ClientConnectionInfo]) {
+    private func updateStatusItemBadge(clients: [ClientConnectionInfo], policy: AccessPolicyState) {
         guard let button = statusItem?.button else { return }
-        if clients.isEmpty {
-            button.title = ""
+        if policy.globalExecutionMode == .paused {
+            button.title = " ⏸"
+        } else if !policy.pendingRules.isEmpty {
+            button.title = " 🔔\(policy.pendingRules.count)"
         } else if clients.contains(where: { $0.activeToolName != nil }) {
             button.title = " ⚡\(clients.count)"
-        } else {
+        } else if policy.globalExecutionMode == .readOnly {
+            button.title = clients.isEmpty ? " 👁" : " 👁\(clients.count)"
+        } else if !clients.isEmpty {
             button.title = " \(clients.count)"
+        } else {
+            button.title = ""
         }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
         self.openMenu = menu
         lastObservedClients = ClientActivityRegistry.shared.listActiveClients()
-        updateStatusItemBadge(clients: lastObservedClients)
+        lastObservedPolicy = AccessControlService.shared.currentState()
+        updateStatusItemBadge(clients: lastObservedClients, policy: lastObservedPolicy)
         rebuildMenu(menu)
         let label = launchAgentLabel
         let inProcess = (httpServer != nil)
@@ -319,6 +357,7 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
                 httpPort: httpPort,
                 inProcessHTTPHealthy: inProcess ? true : nil
             )
+            let policy = AccessControlService.shared.currentState()
             let agentRunning: Bool
             if inProcess {
                 agentRunning = true
@@ -332,14 +371,18 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
             let changed = (self.lastObservedHTTPHealthy != snap.httpHealthy)
                 || (self.lastObservedAgentRunning != agentRunning)
                 || (self.lastObservedClients != snap.activeClients)
+                || (self.lastObservedPolicy != policy)
+                || (self.lastObservedStagedCount != snap.stagedWindowCount)
             self.lastObservedHTTPHealthy = snap.httpHealthy
             self.lastObservedAgentRunning = agentRunning
             self.lastObservedClients = snap.activeClients
-            self.updateStatusItemBadge(clients: snap.activeClients)
+            self.lastObservedPolicy = policy
+            self.lastObservedStagedCount = snap.stagedWindowCount
+            self.updateStatusItemBadge(clients: snap.activeClients, policy: policy)
             if changed, self.openMenu === menu {
                 self.rebuildMenu(menu)
             }
-            self.applySnapshotToStatusTooltip(snap)
+            self.applySnapshotToStatusTooltip(snap, policy: policy)
         }
     }
 
@@ -349,19 +392,30 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
         }
     }
 
-    private func applySnapshotToStatusTooltip(_ snap: BridgeStatusSnapshot) {
-        let httpPart = snap.httpHealthy ? "HTTP稼働中 (:\(httpPort))" : "ローカル待機"
+    private func applySnapshotToStatusTooltip(_ snap: BridgeStatusSnapshot, policy: AccessPolicyState? = nil) {
+        let currentPolicy = policy ?? lastObservedPolicy
+        let modePart: String
+        switch currentPolicy.globalExecutionMode {
+        case .normal:
+            modePart = snap.httpHealthy ? "HTTP稼働中 (:\(httpPort))" : "ローカル待機"
+        case .readOnly:
+            modePart = "👁読み取り専用"
+        case .paused:
+            modePart = "⏸一時停止中"
+        }
         let axPart = snap.bridgeAXTrusted ? "AX:OK" : "AX:未許可"
         let scrPart = snap.bridgeScreenRecording ? "画面収録:OK" : "画面収録:メインのみ"
         let clientPart: String
-        if snap.activeClients.isEmpty {
+        if !currentPolicy.pendingRules.isEmpty {
+            clientPart = "承認待ち: \(currentPolicy.pendingRules.count)件"
+        } else if snap.activeClients.isEmpty {
             clientPart = "接続: 0件"
         } else {
             let names = snap.activeClients.prefix(2).map(\.clientName).joined(separator: ", ")
             let suffix = snap.activeClients.count > 2 ? " ほか\(snap.activeClients.count - 2)件" : ""
             clientPart = "接続: \(snap.activeClients.count)件 (\(names)\(suffix))"
         }
-        statusItem?.button?.toolTip = "CuaSkyBridge \(snap.bridgeVersion) — \(httpPart) / \(axPart) / \(scrPart) / \(clientPart)"
+        statusItem?.button?.toolTip = "CuaSkyBridge \(snap.bridgeVersion) — \(modePart) / \(axPart) / \(scrPart) / \(clientPart)"
     }
 
     private func rebuildMenu(_ menu: NSMenu) {
@@ -446,9 +500,15 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
             for client in lastObservedClients.prefix(6) {
                 let badge = client.transport.uppercased()
                 let origin = client.remoteAddress ?? client.parentProcessName ?? "pid \(client.ownerPID)"
-                let line = "  [\(badge)] \(client.clientName) (\(origin)) — \(client.statusSummary())"
+                let ruleTag: String
+                switch lastObservedPolicy.rules[client.clientKey]?.decision {
+                case .readOnly: ruleTag = " [読取専用]"
+                case .deny: ruleTag = " [ブロック中]"
+                default: ruleTag = ""
+                }
+                let line = "  [\(badge)] \(client.clientName) (\(origin))\(ruleTag) — \(client.statusSummary())"
                 let clientItem = NSMenuItem(title: line, action: nil, keyEquivalent: "")
-                clientItem.isEnabled = false
+                clientItem.submenu = buildActiveClientSubmenu(for: client)
                 menu.addItem(clientItem)
             }
             if lastObservedClients.count > 6 {
@@ -460,6 +520,82 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
                 moreItem.isEnabled = false
                 menu.addItem(moreItem)
             }
+        }
+
+        let pendingList = lastObservedPolicy.pendingRules
+        if !pendingList.isEmpty {
+            menu.addItem(.separator())
+            let pendingHeader = NSMenuItem(title: "🔔 承認待ちクライアント (\(pendingList.count)件)", action: nil, keyEquivalent: "")
+            pendingHeader.isEnabled = false
+            menu.addItem(pendingHeader)
+            for rule in pendingList.prefix(5) {
+                let addr = rule.remoteAddress.map { " (\($0))" } ?? ""
+                let item = NSMenuItem(title: "  [\(rule.transport.uppercased())] \(rule.displayName)\(addr)", action: nil, keyEquivalent: "")
+                item.submenu = buildRuleSubmenu(for: rule, isPending: true)
+                menu.addItem(item)
+            }
+        }
+
+        let blockedList = lastObservedPolicy.blockedRules
+        if !blockedList.isEmpty {
+            menu.addItem(.separator())
+            let blockedHeader = NSMenuItem(title: "🚫 ブロック中 (\(blockedList.count)件)", action: nil, keyEquivalent: "")
+            blockedHeader.isEnabled = false
+            menu.addItem(blockedHeader)
+            for rule in blockedList.prefix(5) {
+                let item = NSMenuItem(title: "  [\(rule.transport.uppercased())] \(rule.displayName)", action: nil, keyEquivalent: "")
+                item.submenu = buildRuleSubmenu(for: rule, isPending: false)
+                menu.addItem(item)
+            }
+        }
+
+        menu.addItem(.separator())
+
+        let modeMenu = NSMenu()
+        let normalModeItem = NSMenuItem(title: "▶ 通常稼働", action: #selector(setNormalModeFromMenu), keyEquivalent: "")
+        normalModeItem.target = self
+        normalModeItem.state = lastObservedPolicy.globalExecutionMode == .normal ? .on : .off
+        modeMenu.addItem(normalModeItem)
+
+        let readOnlyModeItem = NSMenuItem(title: "👁 読み取り専用（観察モード）", action: #selector(setReadOnlyModeFromMenu), keyEquivalent: "")
+        readOnlyModeItem.target = self
+        readOnlyModeItem.state = lastObservedPolicy.globalExecutionMode == .readOnly ? .on : .off
+        modeMenu.addItem(readOnlyModeItem)
+
+        let pauseModeItem = NSMenuItem(title: "⏸ 緊急一時停止（全ツール拒否）", action: #selector(setPausedModeFromMenu), keyEquivalent: "")
+        pauseModeItem.target = self
+        pauseModeItem.state = lastObservedPolicy.globalExecutionMode == .paused ? .on : .off
+        modeMenu.addItem(pauseModeItem)
+
+        modeMenu.addItem(.separator())
+
+        let approvalToggle = NSMenuItem(
+            title: "🔒 新規クライアントを承認制にする",
+            action: #selector(toggleApprovalModeFromMenu),
+            keyEquivalent: ""
+        )
+        approvalToggle.target = self
+        approvalToggle.state = lastObservedPolicy.accessMode == .approvalRequired ? .on : .off
+        modeMenu.addItem(approvalToggle)
+
+        let modeTitle: String
+        switch lastObservedPolicy.globalExecutionMode {
+        case .normal: modeTitle = "🛡 実行モード: 通常稼働"
+        case .readOnly: modeTitle = "👁 実行モード: 読み取り専用"
+        case .paused: modeTitle = "⏸ 実行モード: 緊急一時停止中"
+        }
+        let controlItem = NSMenuItem(title: modeTitle, action: nil, keyEquivalent: "")
+        controlItem.submenu = modeMenu
+        menu.addItem(controlItem)
+
+        if lastObservedStagedCount > 0 {
+            let restoreItem = NSMenuItem(
+                title: "🪟 退避中ウィンドウ (\(lastObservedStagedCount)件) を元の画面へ戻す",
+                action: #selector(restoreStagedWindowsFromMenu),
+                keyEquivalent: ""
+            )
+            restoreItem.target = self
+            menu.addItem(restoreItem)
         }
 
         menu.addItem(.separator())
@@ -522,6 +658,20 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
                 launchAgentPlistPath: launchAgentPlistPath,
                 onStartLaunchAgent: { [weak self] in
                     self?.handoffToLaunchAgent()
+                },
+                onDisconnectSession: { [weak self] sessionID in
+                    if !sessionID.hasPrefix("stdio-"), let server = self?.httpServer {
+                        _ = await server.disconnectSession(sessionID)
+                    } else {
+                        try? AccessControlService.shared.requestSessionDisconnect(sessionID: sessionID)
+                    }
+                    await self?.syncClientStatusImmediately()
+                },
+                onDisconnectClient: { [weak self] clientKey in
+                    if let server = self?.httpServer {
+                        _ = await server.disconnectClient(clientKey: clientKey)
+                    }
+                    await self?.syncClientStatusImmediately()
                 }
             )
             let rootView = OnboardingView(model: vm)
@@ -552,6 +702,274 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
         _ = CGRequestScreenCaptureAccess()
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: - Client Access Control Menu Actions
+
+    private func buildActiveClientSubmenu(for client: ClientConnectionInfo) -> NSMenu {
+        let sub = NSMenu()
+        let payload = MenuActionPayload(
+            sessionID: client.id,
+            clientKey: client.clientKey,
+            transport: client.transport,
+            displayName: client.clientName,
+            remoteAddress: client.remoteAddress
+        )
+
+        let disconnectItem = NSMenuItem(
+            title: "⚡ この接続を今すぐ切断",
+            action: #selector(disconnectClientSessionFromMenu(_:)),
+            keyEquivalent: ""
+        )
+        disconnectItem.target = self
+        disconnectItem.representedObject = payload
+        sub.addItem(disconnectItem)
+
+        sub.addItem(.separator())
+
+        let isRO = (lastObservedPolicy.rules[client.clientKey]?.decision == .readOnly)
+        if isRO {
+            let allowItem = NSMenuItem(
+                title: "✅ 通常許可（フル操作）に戻す",
+                action: #selector(allowClientFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            allowItem.target = self
+            allowItem.representedObject = payload
+            sub.addItem(allowItem)
+        } else {
+            let roItem = NSMenuItem(
+                title: "👁 このクライアントを読み取り専用にする",
+                action: #selector(readOnlyClientFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            roItem.target = self
+            roItem.representedObject = payload
+            sub.addItem(roItem)
+        }
+
+        let blockItem = NSMenuItem(
+            title: "🚫 このクライアントをブロック（切断＆再接続拒否）",
+            action: #selector(blockClientFromMenu(_:)),
+            keyEquivalent: ""
+        )
+        blockItem.target = self
+        blockItem.representedObject = payload
+        sub.addItem(blockItem)
+
+        return sub
+    }
+
+    private func buildRuleSubmenu(for rule: ClientAccessRule, isPending: Bool) -> NSMenu {
+        let sub = NSMenu()
+        let payload = MenuActionPayload(
+            sessionID: nil,
+            clientKey: rule.clientKey,
+            transport: rule.transport,
+            displayName: rule.displayName,
+            remoteAddress: rule.remoteAddress
+        )
+
+        let allowItem = NSMenuItem(
+            title: isPending ? "✅ 許可する（通常操作）" : "✅ ブロック解除して許可",
+            action: #selector(allowClientFromMenu(_:)),
+            keyEquivalent: ""
+        )
+        allowItem.target = self
+        allowItem.representedObject = payload
+        sub.addItem(allowItem)
+
+        let roItem = NSMenuItem(
+            title: "👁 読み取り専用で許可する",
+            action: #selector(readOnlyClientFromMenu(_:)),
+            keyEquivalent: ""
+        )
+        roItem.target = self
+        roItem.representedObject = payload
+        sub.addItem(roItem)
+
+        if isPending {
+            let denyItem = NSMenuItem(
+                title: "🚫 拒否（ブロック）する",
+                action: #selector(blockClientFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            denyItem.target = self
+            denyItem.representedObject = payload
+            sub.addItem(denyItem)
+        } else {
+            let removeItem = NSMenuItem(
+                title: "🗑 ルールを削除",
+                action: #selector(removeClientRuleFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            removeItem.target = self
+            removeItem.representedObject = payload
+            sub.addItem(removeItem)
+        }
+
+        return sub
+    }
+
+    private func syncClientStatusImmediately() async {
+        let (clients, policy, staged) = await Task.detached(priority: .userInitiated) {
+            let c = ClientActivityRegistry.shared.listActiveClients()
+            let p = AccessControlService.shared.currentState()
+            let s = await WorkspaceSessionService.shared.listStagedWindows().count
+            return (c, p, s)
+        }.value
+        self.lastObservedClients = clients
+        self.lastObservedPolicy = policy
+        self.lastObservedStagedCount = staged
+        self.updateStatusItemBadge(clients: clients, policy: policy)
+        if let menu = self.openMenu {
+            self.rebuildMenu(menu)
+        }
+        await self.viewModel?.refresh(forceReloadVersion: false)
+    }
+
+    private func performPolicyUpdate(_ action: () throws -> Void) -> Bool {
+        do {
+            try action()
+            return true
+        } catch {
+            fputs("[cua-sky-bridge] policy update failed: \(error)\n", stderr)
+            viewModel?.actionMessage = "ポリシーの保存に失敗しました: \(error)"
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "アクセス制御設定の保存に失敗しました"
+            alert.informativeText = "\(error)"
+            alert.addButton(withTitle: "OK")
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+            return false
+        }
+    }
+
+    @objc private func disconnectClientSessionFromMenu(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? MenuActionPayload,
+              let sid = payload.sessionID
+        else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            if !sid.hasPrefix("stdio-"), let server = self.httpServer, payload.transport == "http" {
+                _ = await server.disconnectSession(sid)
+            } else {
+                _ = await MainActor.run {
+                    self.performPolicyUpdate {
+                        try AccessControlService.shared.requestSessionDisconnect(sessionID: sid)
+                    }
+                }
+            }
+            await self.syncClientStatusImmediately()
+        }
+    }
+
+    @objc private func allowClientFromMenu(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? MenuActionPayload else { return }
+        guard performPolicyUpdate({
+            _ = try AccessControlService.shared.setClientRule(
+                clientKey: payload.clientKey,
+                transport: payload.transport,
+                displayName: payload.displayName,
+                remoteAddress: payload.remoteAddress,
+                decision: .allow,
+                note: "メニューから許可"
+            )
+        }) else { return }
+        Task { [weak self] in await self?.syncClientStatusImmediately() }
+    }
+
+    @objc private func readOnlyClientFromMenu(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? MenuActionPayload else { return }
+        guard performPolicyUpdate({
+            _ = try AccessControlService.shared.setClientRule(
+                clientKey: payload.clientKey,
+                transport: payload.transport,
+                displayName: payload.displayName,
+                remoteAddress: payload.remoteAddress,
+                decision: .readOnly,
+                note: "メニューから読み取り専用"
+            )
+        }) else { return }
+        Task { [weak self] in await self?.syncClientStatusImmediately() }
+    }
+
+    @objc private func blockClientFromMenu(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? MenuActionPayload else { return }
+        guard performPolicyUpdate({
+            _ = try AccessControlService.shared.setClientRule(
+                clientKey: payload.clientKey,
+                transport: payload.transport,
+                displayName: payload.displayName,
+                remoteAddress: payload.remoteAddress,
+                decision: .deny,
+                note: "メニューからブロック"
+            )
+        }) else { return }
+        Task { [weak self] in
+            if let server = self?.httpServer {
+                _ = await server.disconnectClient(clientKey: payload.clientKey)
+            }
+            var targetSessionIDs = Set(
+                ClientActivityRegistry.shared.listActiveClients()
+                    .filter { $0.clientKey == payload.clientKey }
+                    .map(\.id)
+            )
+            if let sid = payload.sessionID {
+                targetSessionIDs.insert(sid)
+            }
+            for sid in targetSessionIDs {
+                try? AccessControlService.shared.requestSessionDisconnect(sessionID: sid)
+            }
+            await self?.syncClientStatusImmediately()
+        }
+    }
+
+    @objc private func removeClientRuleFromMenu(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? MenuActionPayload else { return }
+        guard performPolicyUpdate({
+            _ = try AccessControlService.shared.removeClientRule(clientKey: payload.clientKey)
+        }) else { return }
+        Task { [weak self] in await self?.syncClientStatusImmediately() }
+    }
+
+    @objc private func setNormalModeFromMenu() {
+        guard performPolicyUpdate({
+            _ = try AccessControlService.shared.setGlobalExecutionMode(.normal)
+        }) else { return }
+        Task { [weak self] in await self?.syncClientStatusImmediately() }
+    }
+
+    @objc private func setReadOnlyModeFromMenu() {
+        guard performPolicyUpdate({
+            _ = try AccessControlService.shared.setGlobalExecutionMode(.readOnly)
+        }) else { return }
+        Task { [weak self] in await self?.syncClientStatusImmediately() }
+    }
+
+    @objc private func setPausedModeFromMenu() {
+        guard performPolicyUpdate({
+            _ = try AccessControlService.shared.setGlobalExecutionMode(.paused)
+        }) else { return }
+        Task { [weak self] in await self?.syncClientStatusImmediately() }
+    }
+
+    @objc private func toggleApprovalModeFromMenu() {
+        guard performPolicyUpdate({
+            let current = AccessControlService.shared.currentState()
+            let next: AccessMode = (current.accessMode == .approvalRequired) ? .allowByDefault : .approvalRequired
+            let active = ClientActivityRegistry.shared.listActiveClients()
+            _ = try AccessControlService.shared.setAccessMode(next, autoAllowClients: active)
+        }) else { return }
+        Task { [weak self] in await self?.syncClientStatusImmediately() }
+    }
+
+    @objc private func restoreStagedWindowsFromMenu() {
+        Task { [weak self] in
+            _ = await WorkspaceSessionService.shared.restoreAllStagedWindows()
+            await self?.syncClientStatusImmediately()
         }
     }
 

@@ -306,16 +306,33 @@ public enum TopologyService {
     public static func execute(
         arguments: JSONValue,
         upstream: UpstreamCaller,
-        skyLight: SkyLightBridge = .shared
+        skyLight: SkyLightBridge = .shared,
+        isAborted: (@Sendable () -> BridgeExecutionAbort?)? = nil
     ) async -> JSONValue {
+        if let abort = isAborted?() {
+            return abort.toToolResult()
+        }
         let appFilter = arguments["app"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
         let includeOffSpace = arguments["include_off_space"]?.boolValue ?? true
         let session = arguments["session"]?.stringValue
 
         var virtualIDs: Set<UInt32> = []
         var agentDisplaysJSON: [JSONValue] = []
-        if let adResp = try? await upstream.callTool(name: "agent_display", arguments: .object(["action": .string("list")])),
-           let displaysArr = adResp["structuredContent"]?["displays"]?.arrayValue {
+        let adResp: JSONValue?
+        do {
+            adResp = try await upstream.callTool(name: "agent_display", arguments: .object(["action": .string("list")]))
+        } catch let err as UpstreamError {
+            if let abort = err.toAbort(using: isAborted) {
+                return abort.toToolResult()
+            }
+            adResp = nil
+        } catch {
+            adResp = nil
+        }
+        if let abort = isAborted?() {
+            return abort.toToolResult()
+        }
+        if let adResp, let displaysArr = adResp["structuredContent"]?["displays"]?.arrayValue {
             agentDisplaysJSON = displaysArr
             for d in displaysArr {
                 if let rawID = d["display_id"]?.intValue, let did = UInt32(exactly: rawID) {
@@ -336,8 +353,21 @@ public enum TopologyService {
         }
 
         var rawWindows: [JSONValue] = []
-        if let lwResp = try? await upstream.callTool(name: "list_windows", arguments: .object(listArgs)),
-           let wins = lwResp["structuredContent"]?["windows"]?.arrayValue {
+        let lwResp: JSONValue?
+        do {
+            lwResp = try await upstream.callTool(name: "list_windows", arguments: .object(listArgs))
+        } catch let err as UpstreamError {
+            if let abort = err.toAbort(using: isAborted) {
+                return abort.toToolResult()
+            }
+            lwResp = nil
+        } catch {
+            lwResp = nil
+        }
+        if let abort = isAborted?() {
+            return abort.toToolResult()
+        }
+        if let lwResp, let wins = lwResp["structuredContent"]?["windows"]?.arrayValue {
             rawWindows = wins
         }
 

@@ -7,6 +7,7 @@ public struct ClientConnectionInfo: Codable, Sendable, Equatable, Identifiable {
     public let transport: String
     public let ownerPID: Int32
     public let parentProcessName: String?
+    public let clientKey: String
     public let clientName: String
     public let clientVersion: String?
     public let userAgent: String?
@@ -25,6 +26,7 @@ public struct ClientConnectionInfo: Codable, Sendable, Equatable, Identifiable {
         transport: String,
         ownerPID: Int32,
         parentProcessName: String? = nil,
+        clientKey: String? = nil,
         clientName: String,
         clientVersion: String? = nil,
         userAgent: String? = nil,
@@ -42,6 +44,11 @@ public struct ClientConnectionInfo: Codable, Sendable, Equatable, Identifiable {
         self.transport = transport
         self.ownerPID = ownerPID
         self.parentProcessName = parentProcessName
+        self.clientKey = clientKey ?? Self.fallbackVerifiedKey(
+            transport: transport,
+            parentProcessName: parentProcessName,
+            ownerPID: ownerPID
+        )
         self.clientName = clientName
         self.clientVersion = clientVersion
         self.userAgent = userAgent
@@ -66,6 +73,12 @@ public struct ClientConnectionInfo: Codable, Sendable, Equatable, Identifiable {
         clientVersion = try c.decodeIfPresent(String.self, forKey: .clientVersion)
         userAgent = try c.decodeIfPresent(String.self, forKey: .userAgent)
         remoteAddress = try c.decodeIfPresent(String.self, forKey: .remoteAddress)
+        clientKey = try c.decodeIfPresent(String.self, forKey: .clientKey)
+            ?? Self.fallbackVerifiedKey(
+                transport: transport,
+                parentProcessName: parentProcessName,
+                ownerPID: ownerPID
+            )
         connectedAt = try c.decode(Date.self, forKey: .connectedAt)
         lastActivityAt = try c.decode(Date.self, forKey: .lastActivityAt)
         lastToolName = try c.decodeIfPresent(String.self, forKey: .lastToolName)
@@ -76,7 +89,22 @@ public struct ClientConnectionInfo: Codable, Sendable, Equatable, Identifiable {
         bootTimeSec = try c.decode(Int64.self, forKey: .bootTimeSec)
     }
 
+    static func fallbackVerifiedKey(
+        transport: String,
+        parentProcessName: String?,
+        ownerPID: Int32
+    ) -> String {
+        if transport == "http" {
+            return AccessControlService.sharedHTTPTokenClientKey
+        }
+        return AccessControlService.makeVerifiedStdioClientKey(
+            parentProcessName: parentProcessName,
+            parentPID: ownerPID
+        )
+    }
+
     func updating(
+        clientKey: String? = nil,
         clientName: String? = nil,
         clientVersion: String? = nil,
         lastActivityAt: Date,
@@ -90,6 +118,7 @@ public struct ClientConnectionInfo: Codable, Sendable, Equatable, Identifiable {
             transport: transport,
             ownerPID: ownerPID,
             parentProcessName: parentProcessName,
+            clientKey: clientKey ?? self.clientKey,
             clientName: clientName ?? self.clientName,
             clientVersion: clientVersion ?? self.clientVersion,
             userAgent: userAgent,
@@ -111,6 +140,7 @@ public struct ClientConnectionInfo: Codable, Sendable, Equatable, Identifiable {
             "id": .string(id),
             "transport": .string(transport),
             "owner_pid": .int(Int64(ownerPID)),
+            "client_key": .string(clientKey),
             "client_name": .string(clientName),
             "connected_at": .string(iso.string(from: connectedAt)),
             "last_activity_at": .string(iso.string(from: lastActivityAt)),
@@ -202,6 +232,7 @@ public final class ClientActivityRegistry: @unchecked Sendable {
         transport: String,
         ownerPID: Int32 = getpid(),
         parentProcessName: String? = nil,
+        clientKey: String? = nil,
         clientName: String,
         clientVersion: String? = nil,
         userAgent: String? = nil,
@@ -209,12 +240,19 @@ public final class ClientActivityRegistry: @unchecked Sendable {
         idleTimeoutSec: TimeInterval? = nil,
         now: Date = Date()
     ) {
+        let resolvedClientName = Self.sanitize(clientName) ?? transport
+        let resolvedKey = clientKey ?? ClientConnectionInfo.fallbackVerifiedKey(
+            transport: transport,
+            parentProcessName: parentProcessName,
+            ownerPID: ownerPID
+        )
         let entry = ClientConnectionInfo(
             id: sessionID,
             transport: transport,
             ownerPID: ownerPID,
             parentProcessName: Self.sanitize(parentProcessName),
-            clientName: Self.sanitize(clientName) ?? transport,
+            clientKey: resolvedKey,
+            clientName: resolvedClientName,
             clientVersion: Self.sanitize(clientVersion, maxLength: 40),
             userAgent: Self.sanitize(userAgent),
             remoteAddress: Self.sanitize(remoteAddress, maxLength: 64),
@@ -244,9 +282,13 @@ public final class ClientActivityRegistry: @unchecked Sendable {
         withExclusiveFileLock {
             var map = readAndPruneLocked(now: now)
             guard let existing = map[sessionID] else { return }
-            let resolvedName = Self.sanitize(clientName) ?? existing.clientName
+            let cleanInfoName = Self.sanitize(clientName)
+            let isGenericInfoName = AccessControlService.isGenericClientName(cleanInfoName)
+            let resolvedName = isGenericInfoName ? existing.clientName : (cleanInfoName ?? existing.clientName)
             let resolvedVer = Self.sanitize(clientVersion, maxLength: 40) ?? existing.clientVersion
+            // 自己申告名で検証済みの clientKey を変更しない
             map[sessionID] = existing.updating(
+                clientKey: existing.clientKey,
                 clientName: resolvedName,
                 clientVersion: resolvedVer,
                 lastActivityAt: now,

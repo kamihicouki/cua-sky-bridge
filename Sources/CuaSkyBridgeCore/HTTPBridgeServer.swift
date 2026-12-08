@@ -75,6 +75,10 @@ public enum BearerAuth {
 public final class HTTPBridgeServer: @unchecked Sendable {
     private struct SessionEntry {
         let multiplexer: BridgeMultiplexer
+        let clientKey: String
+        let tokenID: String?
+        let displayName: String
+        let remoteAddress: String
         var lastUsed: Date
         var inFlightCount: Int
     }
@@ -89,6 +93,8 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         private let offSpaceAX: OffSpaceAXService
         private let workspace: WorkspaceSessionService
         private let activityRegistry: ClientActivityRegistry
+        private let accessControl: AccessControlService
+        private let auditLog: AuditLogStore
 
         init(
             cuaBin: String,
@@ -96,6 +102,8 @@ public final class HTTPBridgeServer: @unchecked Sendable {
             offSpaceAX: OffSpaceAXService = .shared,
             workspace: WorkspaceSessionService = .shared,
             activityRegistry: ClientActivityRegistry = .shared,
+            accessControl: AccessControlService = .shared,
+            auditLog: AuditLogStore = .shared,
             maxSessions: Int = 12,
             idleTTL: TimeInterval = 300,
             pruneInterval: TimeInterval = 60
@@ -105,6 +113,8 @@ public final class HTTPBridgeServer: @unchecked Sendable {
             self.offSpaceAX = offSpaceAX
             self.workspace = workspace
             self.activityRegistry = activityRegistry
+            self.accessControl = accessControl
+            self.auditLog = auditLog
             self.maxSessions = maxSessions
             self.idleTTL = idleTTL
             self.pruneInterval = pruneInterval
@@ -115,7 +125,13 @@ public final class HTTPBridgeServer: @unchecked Sendable {
             case capacityExhausted
         }
 
-        func createSession(userAgent: String?, remoteAddress: String?) async -> CreateSessionResult {
+        func createSession(
+            clientKey: String,
+            tokenID: String?,
+            displayName: String,
+            userAgent: String?,
+            remoteAddress: String
+        ) async -> CreateSessionResult {
             await pruneExpired()
             if sessions.count >= maxSessions {
                 guard let oldestIdle = sessions.filter({ $0.value.inFlightCount == 0 }).min(by: { $0.value.lastUsed < $1.value.lastUsed }) else {
@@ -127,33 +143,60 @@ public final class HTTPBridgeServer: @unchecked Sendable {
             }
             let sid = UUID().uuidString.lowercased()
             let registryID = "http-\(sid)"
-            let upstream = UpstreamProcessSession(executablePath: cuaBin, arguments: cuaArgs)
+            let upstream = UpstreamProcessSession(
+                executablePath: cuaBin,
+                arguments: cuaArgs,
+                isPausedChecker: { [accessControl] in
+                    accessControl.currentState().globalExecutionMode == .paused
+                }
+            )
             let mux = BridgeMultiplexer(
                 upstream: upstream,
                 offSpaceAX: offSpaceAX,
                 workspace: workspace,
                 sessionID: registryID,
-                activityRegistry: activityRegistry
+                transport: "http",
+                initialClientKey: clientKey,
+                initialClientName: displayName,
+                initialUserAgent: userAgent,
+                initialRemoteAddress: remoteAddress,
+                activityRegistry: activityRegistry,
+                accessControl: accessControl,
+                auditLog: auditLog
             )
             activityRegistry.register(
                 sessionID: registryID,
                 transport: "http",
                 ownerPID: getpid(),
-                clientName: Self.inferClientName(fromUserAgent: userAgent),
+                clientKey: clientKey,
+                clientName: displayName,
                 userAgent: userAgent,
                 remoteAddress: remoteAddress,
                 idleTimeoutSec: idleTTL + pruneInterval + 5
             )
-            sessions[sid] = SessionEntry(multiplexer: mux, lastUsed: Date(), inFlightCount: 1)
+            sessions[sid] = SessionEntry(
+                multiplexer: mux,
+                clientKey: clientKey,
+                tokenID: tokenID,
+                displayName: displayName,
+                remoteAddress: remoteAddress,
+                lastUsed: Date(),
+                inFlightCount: 1
+            )
             return .created(id: sid, multiplexer: mux)
         }
 
-        func beginRequest(for sessionID: String) -> BridgeMultiplexer? {
+        func sessionClientKey(for sessionID: String) -> String? {
+            let sid = sessionID.hasPrefix("http-") ? String(sessionID.dropFirst(5)) : sessionID
+            return sessions[sid]?.clientKey
+        }
+
+        func beginRequest(for sessionID: String) -> (multiplexer: BridgeMultiplexer, clientKey: String, displayName: String, remoteAddress: String)? {
             guard var entry = sessions[sessionID] else { return nil }
             entry.lastUsed = Date()
             entry.inFlightCount += 1
             sessions[sessionID] = entry
-            return entry.multiplexer
+            return (entry.multiplexer, entry.clientKey, entry.displayName, entry.remoteAddress)
         }
 
         func endRequest(for sessionID: String) {
@@ -164,22 +207,51 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         }
 
         func removeSession(_ sessionID: String) async -> Bool {
-            guard let removed = sessions.removeValue(forKey: sessionID) else {
+            let sid = sessionID.hasPrefix("http-") ? String(sessionID.dropFirst(5)) : sessionID
+            guard let removed = sessions.removeValue(forKey: sid) else {
+                activityRegistry.unregister(sessionID: "http-\(sid)")
                 return false
             }
-            activityRegistry.unregister(sessionID: "http-\(sessionID)")
+            activityRegistry.unregister(sessionID: "http-\(sid)")
+            removed.multiplexer.cancelInFlight()
             await removed.multiplexer.close()
             return true
         }
 
+        func disconnectClient(clientKey: String) async -> Int {
+            let matching = sessions.filter { $0.value.clientKey == clientKey }.map(\.key)
+            for sid in matching {
+                try? accessControl.requestSessionDisconnect(sessionID: "http-\(sid)")
+                _ = await removeSession(sid)
+            }
+            return matching.count
+        }
+
         func pruneExpired() async {
             let cutoff = Date().addingTimeInterval(-idleTTL)
-            let expiredIDs = sessions
-                .filter { $0.value.inFlightCount == 0 && $0.value.lastUsed < cutoff }
-                .map(\.key)
+            let expiredIDs = sessions.filter { id, entry in
+                // 管理者切断・ブロック要求は実行中セッションにも即時適用する
+                if accessControl.isSessionDisconnected("http-\(id)") {
+                    return true
+                }
+                if let tid = entry.tokenID, !accessControl.isTokenActive(tid) {
+                    return true
+                }
+                if case .denied = accessControl.evaluateConnection(
+                    clientKey: entry.clientKey,
+                    transport: "http",
+                    displayName: entry.displayName,
+                    remoteAddress: entry.remoteAddress
+                ) {
+                    return true
+                }
+                // アイドルタイムアウト回収のみ実行中リクエストを保護する
+                return entry.inFlightCount == 0 && entry.lastUsed < cutoff
+            }.map(\.key)
             for id in expiredIDs {
                 if let entry = sessions.removeValue(forKey: id) {
                     activityRegistry.unregister(sessionID: "http-\(id)")
+                    entry.multiplexer.cancelInFlight()
                     await entry.multiplexer.close()
                 }
             }
@@ -194,7 +266,7 @@ public final class HTTPBridgeServer: @unchecked Sendable {
             }
         }
 
-        private static func inferClientName(fromUserAgent userAgent: String?) -> String {
+        static func inferClientName(fromUserAgent userAgent: String?) -> String {
             guard let clean = ClientActivityRegistry.sanitize(userAgent), !clean.isEmpty else {
                 return "http-client"
             }
@@ -207,8 +279,10 @@ public final class HTTPBridgeServer: @unchecked Sendable {
 
     private let host: String
     private let requestedPort: UInt16
-    private let expectedAuthHeader: String
+    private let sharedBearerToken: String
     private let store: SessionStore
+    private let accessControl: AccessControlService
+    private let auditLog: AuditLogStore
     private let pruneInterval: TimeInterval
     private let maxBodyBytes: Int
 
@@ -233,6 +307,8 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         offSpaceAX: OffSpaceAXService = .shared,
         workspace: WorkspaceSessionService = .shared,
         activityRegistry: ClientActivityRegistry = .shared,
+        accessControl: AccessControlService = .shared,
+        auditLog: AuditLogStore = .shared,
         maxSessions: Int = 12,
         idleTTL: TimeInterval = 300,
         pruneInterval: TimeInterval = 60,
@@ -240,13 +316,17 @@ public final class HTTPBridgeServer: @unchecked Sendable {
     ) {
         self.host = host
         self.requestedPort = port
-        self.expectedAuthHeader = "Bearer \(bearerToken)"
+        self.sharedBearerToken = bearerToken
+        self.accessControl = accessControl
+        self.auditLog = auditLog
         self.store = SessionStore(
             cuaBin: cuaBin,
             cuaArgs: cuaArgs,
             offSpaceAX: offSpaceAX,
             workspace: workspace,
             activityRegistry: activityRegistry,
+            accessControl: accessControl,
+            auditLog: auditLog,
             maxSessions: maxSessions,
             idleTTL: idleTTL,
             pruneInterval: pruneInterval
@@ -345,6 +425,25 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         await store.closeAll()
     }
 
+    /// 指定セッションを即座に強制切断して上流プロセスを終了する（`http-<sid>` / `<sid>` 両対応）
+    @discardableResult
+    public func disconnectSession(_ sessionIDOrRegistryID: String) async -> Bool {
+        guard !sessionIDOrRegistryID.hasPrefix("stdio-") else {
+            return false
+        }
+        let registryID = sessionIDOrRegistryID.hasPrefix("http-")
+            ? sessionIDOrRegistryID
+            : "http-\(sessionIDOrRegistryID)"
+        try? accessControl.requestSessionDisconnect(sessionID: registryID)
+        return await store.removeSession(sessionIDOrRegistryID)
+    }
+
+    /// 指定クライアントキーの全アクティブ HTTP セッションを即座に強制切断する
+    @discardableResult
+    public func disconnectClient(clientKey: String) async -> Int {
+        await store.disconnectClient(clientKey: clientKey)
+    }
+
     private func shouldStop() -> Bool {
         stateLock.withLock { isStopped }
     }
@@ -426,16 +525,25 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         var value: RoutedResponse?
     }
 
+    private enum FastRouteOutcome: Sendable {
+        case respond(RoutedResponse)
+        case authenticated(AuthenticatedHTTPClient)
+    }
+
     private func routeRequestBlocking(_ req: ParsedRequest) -> RoutedResponse {
         // 認証・ヘルスチェック・メソッド検証など同期で完結する経路は Task 起動すら省略して高速応答する
-        if let fastResp = fastRouteResponse(req) {
+        let authClient: AuthenticatedHTTPClient
+        switch fastRouteResponse(req) {
+        case .respond(let fastResp):
             return fastResp
+        case .authenticated(let client):
+            authClient = client
         }
 
         let sem = DispatchSemaphore(value: 0)
         let box = ResponseBox()
         Task.detached(priority: .userInitiated) {
-            box.value = await self.routeRequest(req)
+            box.value = await self.routeRequest(req, authClient: authClient)
             sem.signal()
         }
         sem.wait()
@@ -446,32 +554,39 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         )
     }
 
-    private func fastRouteResponse(_ req: ParsedRequest) -> RoutedResponse? {
+    private func authenticate(_ req: ParsedRequest) -> AuthenticatedHTTPClient? {
+        let authHeaders = req.headers.filter { $0.name.lowercased() == "authorization" }
+        guard authHeaders.count == 1 else { return nil }
+        let raw = authHeaders[0].value
+        guard raw.hasPrefix("Bearer ") else { return nil }
+        let presented = String(raw.dropFirst("Bearer ".count))
+        return accessControl.authenticateBearerToken(presented, sharedBearerToken: sharedBearerToken)
+    }
+
+    private func fastRouteResponse(_ req: ParsedRequest) -> FastRouteOutcome {
         if req.path == "/healthz" && req.method == "GET" {
-            return RoutedResponse(
+            return .respond(RoutedResponse(
                 status: 200,
                 headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
                 body: Data("{\"status\":\"ok\"}\n".utf8)
-            )
+            ))
         }
         if req.path != "/mcp" {
-            return RoutedResponse(
+            return .respond(RoutedResponse(
                 status: 404,
                 headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
                 body: Data(#"{"error":"not_found"}"#.utf8)
-            )
+            ))
         }
         if req.headers.contains(where: { $0.name.lowercased() == "origin" }) {
-            return RoutedResponse(
+            return .respond(RoutedResponse(
                 status: 403,
                 headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
                 body: Data(#"{"error":"origin_not_allowed"}"#.utf8)
-            )
+            ))
         }
-        let authHeaders = req.headers.filter { $0.name.lowercased() == "authorization" }
-        guard authHeaders.count == 1,
-              BearerAuth.constantTimeEquals(authHeaders[0].value, expectedAuthHeader) else {
-            return RoutedResponse(
+        guard let authClient = authenticate(req) else {
+            return .respond(RoutedResponse(
                 status: 401,
                 headers: [
                     ("Content-Type", "application/json"),
@@ -479,10 +594,10 @@ public final class HTTPBridgeServer: @unchecked Sendable {
                     ("WWW-Authenticate", #"Bearer realm="cua-mcp""#),
                 ],
                 body: Data(#"{"error":"unauthorized"}"#.utf8)
-            )
+            ))
         }
         if req.method == "GET" || (req.method != "POST" && req.method != "DELETE") {
-            return RoutedResponse(
+            return .respond(RoutedResponse(
                 status: 405,
                 headers: [
                     ("Content-Type", "application/json"),
@@ -490,9 +605,9 @@ public final class HTTPBridgeServer: @unchecked Sendable {
                     ("Cache-Control", "no-store"),
                 ],
                 body: Data(#"{"error":"method_not_allowed"}"#.utf8)
-            )
+            ))
         }
-        return nil
+        return .authenticated(authClient)
     }
 
     private enum ReadOutcome {
@@ -607,11 +722,39 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         let body: Data
     }
 
-    private func routeRequest(_ req: ParsedRequest) async -> RoutedResponse {
+    private final class DisconnectFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var markedCode: String?
+        private var markedMessage: String?
+
+        func mark(code: String, message: String) {
+            lock.withLock {
+                if markedCode == nil {
+                    markedCode = code
+                    markedMessage = message
+                }
+            }
+        }
+
+        func take() -> (code: String, message: String)? {
+            lock.withLock {
+                guard let code = markedCode, let message = markedMessage else { return nil }
+                return (code, message)
+            }
+        }
+    }
+
+    private func routeRequest(_ req: ParsedRequest, authClient: AuthenticatedHTTPClient) async -> RoutedResponse {
         let sessionHeader = req.headers.first { $0.name.lowercased() == "mcp-session-id" }?.value
 
         if req.method == "DELETE" {
             if let sid = sessionHeader {
+                if let ownerKey = await store.sessionClientKey(for: sid), ownerKey != authClient.clientKey {
+                    return Self.forbiddenResponse(
+                        code: "session_owner_mismatch",
+                        message: "このセッションの所有者トークンと一致しないため操作を拒否しました。"
+                    )
+                }
                 _ = await store.removeSession(sid)
             }
             return RoutedResponse(
@@ -635,14 +778,43 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         let method = message["method"]?.stringValue
         let userAgent = req.headers.first { $0.name.lowercased() == "user-agent" }?.value
         let remoteAddr = Self.extractRemoteAddress(from: req.headers, peerAddress: req.peerAddress)
+        let infoName = message["params"]?["clientInfo"]?["name"]?.stringValue
+        let resolvedDisplayName: String
+        if !AccessControlService.isGenericClientName(infoName),
+           let cleanInfo = ClientActivityRegistry.sanitize(infoName)
+        {
+            resolvedDisplayName = cleanInfo
+        } else {
+            resolvedDisplayName = authClient.isSharedToken
+                ? SessionStore.inferClientName(fromUserAgent: userAgent)
+                : authClient.defaultDisplayName
+        }
+
         let activeSessionID: String
+        let activeClientKey = authClient.clientKey
+        let activeDisplayName: String
         let mux: BridgeMultiplexer
         var ephemeralOneShot = false
 
         if method == "initialize" {
-            switch await store.createSession(userAgent: userAgent, remoteAddress: remoteAddr) {
+            if case .denied(let code, let msg) = accessControl.evaluateConnection(
+                clientKey: activeClientKey,
+                transport: "http",
+                displayName: resolvedDisplayName,
+                remoteAddress: remoteAddr
+            ) {
+                return Self.forbiddenResponse(code: code, message: msg)
+            }
+            switch await store.createSession(
+                clientKey: activeClientKey,
+                tokenID: authClient.tokenID,
+                displayName: resolvedDisplayName,
+                userAgent: userAgent,
+                remoteAddress: remoteAddr
+            ) {
             case .created(let id, let m):
                 activeSessionID = id
+                activeDisplayName = resolvedDisplayName
                 mux = m
             case .capacityExhausted:
                 return RoutedResponse(
@@ -656,19 +828,88 @@ public final class HTTPBridgeServer: @unchecked Sendable {
                 )
             }
         } else if let sid = sessionHeader, !sid.isEmpty {
-            guard let existing = await store.beginRequest(for: sid) else {
+            guard let started = await store.beginRequest(for: sid) else {
                 return RoutedResponse(
                     status: 404,
                     headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
                     body: Data(#"{"error":"session_not_found"}"#.utf8)
                 )
             }
+            guard started.clientKey == authClient.clientKey else {
+                await store.endRequest(for: sid)
+                recordBlockedToolCallIfNeeded(
+                    message: message,
+                    sessionID: "http-\(sid)",
+                    clientKey: activeClientKey,
+                    clientName: resolvedDisplayName,
+                    code: "session_owner_mismatch"
+                )
+                return Self.forbiddenResponse(
+                    code: "session_owner_mismatch",
+                    message: "このセッションの所有者トークンと一致しないためアクセスを拒否しました。"
+                )
+            }
+            if accessControl.isSessionDisconnected("http-\(sid)") {
+                await store.endRequest(for: sid)
+                _ = await store.removeSession(sid)
+                recordBlockedToolCallIfNeeded(
+                    message: message,
+                    sessionID: "http-\(sid)",
+                    clientKey: started.clientKey,
+                    clientName: started.displayName,
+                    code: "session_disconnected"
+                )
+                return Self.forbiddenResponse(
+                    code: "session_disconnected",
+                    message: "このセッションは管理者により切断されました。再接続してください。"
+                )
+            }
+            if case .denied(let code, let msg) = accessControl.evaluateConnection(
+                clientKey: started.clientKey,
+                transport: "http",
+                displayName: started.displayName,
+                remoteAddress: started.remoteAddress
+            ) {
+                await store.endRequest(for: sid)
+                _ = await store.removeSession(sid)
+                recordBlockedToolCallIfNeeded(
+                    message: message,
+                    sessionID: "http-\(sid)",
+                    clientKey: started.clientKey,
+                    clientName: started.displayName,
+                    code: code
+                )
+                return Self.forbiddenResponse(code: code, message: msg)
+            }
             activeSessionID = sid
-            mux = existing
+            activeDisplayName = started.displayName
+            mux = started.multiplexer
         } else {
-            switch await store.createSession(userAgent: userAgent, remoteAddress: remoteAddr) {
+            if case .denied(let code, let msg) = accessControl.evaluateConnection(
+                clientKey: activeClientKey,
+                transport: "http",
+                displayName: resolvedDisplayName,
+                remoteAddress: remoteAddr
+            ) {
+                recordBlockedToolCallIfNeeded(
+                    message: message,
+                    sessionID: "-",
+                    clientKey: activeClientKey,
+                    clientName: resolvedDisplayName,
+                    code: code
+                )
+                return Self.forbiddenResponse(code: code, message: msg)
+            }
+            switch await store.createSession(
+                clientKey: activeClientKey,
+                tokenID: authClient.tokenID,
+                displayName: resolvedDisplayName,
+                userAgent: userAgent,
+                remoteAddress: remoteAddr
+            ) {
             case .created(let id, let m):
                 activeSessionID = id
+                activeDisplayName = resolvedDisplayName
                 mux = m
                 ephemeralOneShot = true
             case .capacityExhausted:
@@ -684,7 +925,55 @@ public final class HTTPBridgeServer: @unchecked Sendable {
             }
         }
 
+        // リクエスト実行中でも管理者の切断・ブロック・トークン失効・緊急停止を 200ms 間隔で検知し、上流ごと即座に解除する
+        let disconnectFlag = DisconnectFlag()
+        let isToolExecution = (method == "tools/call" || method == "cua/driver/v1/exchange")
+        let watchTask = Task { [store, accessControl, activeSessionID, activeClientKey, activeDisplayName, remoteAddr, authClient, mux, isToolExecution] in
+            while !Task.isCancelled {
+                if let hit = Self.evaluateActiveDisconnect(
+                    accessControl: accessControl,
+                    sessionID: activeSessionID,
+                    tokenID: authClient.tokenID,
+                    clientKey: activeClientKey,
+                    displayName: activeDisplayName,
+                    remoteAddress: remoteAddr
+                ) {
+                    disconnectFlag.mark(code: hit.code, message: hit.message)
+                    _ = await store.removeSession(activeSessionID)
+                    mux.cancelInFlight()
+                    await mux.close()
+                    break
+                }
+                if isToolExecution {
+                    mux.abortInFlightIfPolicyChanged()
+                }
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
+
         let reply = await mux.handleMessage(message)
+        watchTask.cancel()
+
+        // Multiplexer 側 100ms 監視が watchTask より先に処理を打ち切って戻った場合でも、
+        // 応答前に切断・失効・ブロック状態を再確認し確実にセッション回収と 403 応答を行う。
+        let finalDisconnect = disconnectFlag.take() ?? Self.evaluateActiveDisconnect(
+            accessControl: accessControl,
+            sessionID: activeSessionID,
+            tokenID: authClient.tokenID,
+            clientKey: activeClientKey,
+            displayName: activeDisplayName,
+            remoteAddress: remoteAddr
+        )
+        if let disconnected = finalDisconnect {
+            if !ephemeralOneShot {
+                await store.endRequest(for: activeSessionID)
+            }
+            _ = await store.removeSession(activeSessionID)
+            mux.cancelInFlight()
+            await mux.close()
+            return Self.forbiddenResponse(code: disconnected.code, message: disconnected.message)
+        }
+
         if ephemeralOneShot {
             _ = await store.removeSession(activeSessionID)
         } else {
@@ -764,6 +1053,84 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         case 503: return "Service Unavailable"
         default: return "Error"
         }
+    }
+
+    private func recordBlockedToolCallIfNeeded(
+        message: JSONValue,
+        sessionID: String,
+        clientKey: String,
+        clientName: String,
+        code: String
+    ) {
+        guard let method = message["method"]?.stringValue,
+              method == "tools/call" || method == "cua/driver/v1/exchange" else {
+            return
+        }
+        var toolName = method
+        if method == "tools/call" {
+            toolName = message["params"]?["name"]?.stringValue ?? "tools/call"
+        } else if method == "cua/driver/v1/exchange" {
+            let params = message["params"]
+            let env = params?["envelope"]?.objectValue != nil ? params?["envelope"] : params
+            toolName = env?["tool"]?.stringValue
+                ?? env?["name"]?.stringValue
+                ?? env?["tool_name"]?.stringValue
+                ?? method
+        }
+        auditLog.append(AuditLogEntry(
+            sessionID: sessionID,
+            transport: "http",
+            clientKey: clientKey,
+            clientName: clientName,
+            toolName: toolName,
+            durationMs: 0,
+            outcome: "blocked",
+            detail: code
+        ))
+    }
+
+    private static func evaluateActiveDisconnect(
+        accessControl: AccessControlService,
+        sessionID: String,
+        tokenID: String?,
+        clientKey: String,
+        displayName: String,
+        remoteAddress: String?
+    ) -> (code: String, message: String)? {
+        if accessControl.isSessionDisconnected("http-\(sessionID)") {
+            return (
+                "session_disconnected",
+                "このセッションは実行中に管理者により切断されました。再接続してください。"
+            )
+        }
+        if let tokenID, !accessControl.isTokenActive(tokenID) {
+            return (
+                "token_revoked",
+                "使用中のクライアントトークンは失効しました。新しいトークンで再接続してください。"
+            )
+        }
+        if case .denied(let code, let msg) = accessControl.evaluateConnection(
+            clientKey: clientKey,
+            transport: "http",
+            displayName: displayName,
+            remoteAddress: remoteAddress
+        ) {
+            return (code, msg)
+        }
+        return nil
+    }
+
+    private static func forbiddenResponse(code: String, message: String) -> RoutedResponse {
+        let payload: JSONValue = .object([
+            "error": .string(code),
+            "message": .string(message),
+        ])
+        let data = (try? payload.serializedData()) ?? Data(#"{"error":"forbidden"}"#.utf8)
+        return RoutedResponse(
+            status: 403,
+            headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
+            body: data
+        )
     }
 
     static func formatSocketAddress(_ storage: inout sockaddr_storage) -> String? {

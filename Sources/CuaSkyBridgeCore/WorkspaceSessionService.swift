@@ -118,7 +118,7 @@ public actor WorkspaceSessionService {
         self.inProcessLock = StateLockRegistry.shared.lock(forPath: resolvedPath)
     }
 
-    private func withWindowGate(windowID: UInt32, _ body: () async -> JSONValue) async -> JSONValue {
+    private func withWindowGate<T>(windowID: UInt32, _ body: () async -> T) async -> T {
         let gateKey = "\(resolvedStatePath):\(windowID)"
         await WindowMutationGate.shared.acquire(key: gateKey)
         let result = await body()
@@ -126,19 +126,26 @@ public actor WorkspaceSessionService {
         return result
     }
 
-    public func execute(arguments: JSONValue, upstream: UpstreamCaller) async -> JSONValue {
+    public func execute(
+        arguments: JSONValue,
+        upstream: UpstreamCaller,
+        isAborted: (@Sendable () -> BridgeExecutionAbort?)? = nil
+    ) async -> JSONValue {
+        if let abort = isAborted?() {
+            return abort.toToolResult()
+        }
         let action = (arguments["action"]?.stringValue ?? "status").lowercased()
         let session = arguments["session"]?.stringValue
 
         switch action {
         case "ensure":
-            return await handleEnsure(arguments: arguments, session: session, upstream: upstream)
+            return await handleEnsure(arguments: arguments, session: session, upstream: upstream, isAborted: isAborted)
         case "stage_window":
-            return await handleStageWindow(arguments: arguments, session: session, upstream: upstream)
+            return await handleStageWindow(arguments: arguments, session: session, upstream: upstream, isAborted: isAborted)
         case "restore_window":
-            return await handleRestoreWindow(arguments: arguments, session: session, upstream: upstream)
+            return await handleRestoreWindow(arguments: arguments, session: session, upstream: upstream, isAborted: isAborted)
         case "status":
-            return await handleStatus(session: session, upstream: upstream)
+            return await handleStatus(session: session, upstream: upstream, isAborted: isAborted)
         default:
             return JSONRPC.toolResult(
                 text: "Unsupported action '\(action)'. Use 'ensure', 'stage_window', 'restore_window', or 'status'.",
@@ -148,9 +155,75 @@ public actor WorkspaceSessionService {
         }
     }
 
+    /// 現在仮想ディスプレイに退避されている有効ウィンドウ一覧を返す
+    public func listStagedWindows() -> [WindowFrame] {
+        (try? withLockedFrames { frames in
+            Array(frames.values).sorted { $0.windowID < $1.windowID }
+        }) ?? []
+    }
+
+    /// 退避されている全ウィンドウを Accessibility API 経由で元の画面座標へ戻す
+    public func restoreAllStagedWindows() async -> (restored: Int, failed: Int) {
+        let frames = listStagedWindows()
+        var restored = 0
+        var failed = 0
+
+        for snapshot in frames {
+            let outcome: Int = await withWindowGate(windowID: snapshot.windowID) {
+                // 並行して再退避・復元が起きた場合に古い座標で上書きしないようゲート取得後に再取得する
+                guard let latest = (try? withLockedFrames { $0[snapshot.windowID] }) else {
+                    return 0
+                }
+                let pid = pid_t(latest.pid)
+                // 既に終了済みのプロセスなら一致する場合のみ掃除する
+                if Darwin.kill(pid, 0) != 0 && errno == ESRCH {
+                    _ = try? withLockedFrames { frames in
+                        if frames[latest.windowID] == latest {
+                            frames.removeValue(forKey: latest.windowID)
+                        }
+                    }
+                    return 0
+                }
+
+                // 別 Space 上のウィンドウも RemoteToken フォールバック込みで解決し、位置・サイズを復元する
+                let ok = await OffSpaceAXService.shared.setWindowFrame(
+                    pid: pid,
+                    windowID: latest.windowID,
+                    x: latest.x,
+                    y: latest.y,
+                    width: latest.width,
+                    height: latest.height
+                )
+                guard ok else {
+                    // 位置またはサイズ復元に失敗した場合は再試行できるよう記録を残す
+                    return -1
+                }
+
+                _ = try? withLockedFrames { frames in
+                    if frames[latest.windowID] == latest {
+                        frames.removeValue(forKey: latest.windowID)
+                    }
+                }
+                return 1
+            }
+
+            if outcome == 1 {
+                restored += 1
+            } else if outcome < 0 {
+                failed += 1
+            }
+        }
+        return (restored, failed)
+    }
+
     // MARK: - Handlers
 
-    private func handleEnsure(arguments: JSONValue, session: String?, upstream: UpstreamCaller) async -> JSONValue {
+    private func handleEnsure(
+        arguments: JSONValue,
+        session: String?,
+        upstream: UpstreamCaller,
+        isAborted: (@Sendable () -> BridgeExecutionAbort?)?
+    ) async -> JSONValue {
         let width = max(arguments["width"]?.intValue ?? 1920, 640)
         let height = max(arguments["height"]?.intValue ?? 1080, 480)
         let name = arguments["name"]?.stringValue ?? "Agent Desktop"
@@ -164,7 +237,18 @@ public actor WorkspaceSessionService {
             if let session, !session.isEmpty {
                 cfgArgs["session"] = .string(session)
             }
-            _ = try? await upstream.callTool(name: "set_config", arguments: .object(cfgArgs))
+            do {
+                _ = try await upstream.callTool(name: "set_config", arguments: .object(cfgArgs))
+            } catch let err as UpstreamError {
+                if let abort = err.toAbort(using: isAborted) {
+                    return abort.toToolResult()
+                }
+            } catch {
+                // カーソル設定最適化の失敗は致命的ではないため続行する
+            }
+            if let abort = isAborted?() {
+                return abort.toToolResult()
+            }
         }
 
         do {
@@ -173,7 +257,8 @@ public actor WorkspaceSessionService {
                 height: height,
                 name: name,
                 session: session,
-                upstream: upstream
+                upstream: upstream,
+                isAborted: isAborted
             )
             return JSONRPC.toolResult(
                 text: "Virtual display ready: id=\(display.displayID) (\(Int(display.width))x\(Int(display.height)) at \(Int(display.x)),\(Int(display.y))).",
@@ -181,6 +266,17 @@ public actor WorkspaceSessionService {
                     "display": display.toJSON(),
                     "cursor_optimized": .bool(optimizeCursor),
                 ])
+            )
+        } catch let abortErr as LocalAbortError {
+            return abortErr.abort.toToolResult()
+        } catch let err as UpstreamError {
+            if let abort = err.toAbort(using: isAborted) {
+                return abort.toToolResult()
+            }
+            return JSONRPC.toolResult(
+                text: "Failed to ensure virtual display: \(err)",
+                structuredContent: .object(["code": .string("workspace_ensure_failed")]),
+                isError: true
             )
         } catch {
             return JSONRPC.toolResult(
@@ -191,7 +287,12 @@ public actor WorkspaceSessionService {
         }
     }
 
-    private func handleStageWindow(arguments: JSONValue, session: String?, upstream: UpstreamCaller) async -> JSONValue {
+    private func handleStageWindow(
+        arguments: JSONValue,
+        session: String?,
+        upstream: UpstreamCaller,
+        isAborted: (@Sendable () -> BridgeExecutionAbort?)?
+    ) async -> JSONValue {
         guard let pid = arguments["pid"]?.intValue, pid > 0,
               let widInt = arguments["window_id"]?.intValue,
               let wid = UInt32(exactly: widInt), wid > 0 else {
@@ -203,21 +304,40 @@ public actor WorkspaceSessionService {
         }
 
         return await withWindowGate(windowID: wid) {
-            await performStageWindow(pid: pid, wid: wid, session: session, upstream: upstream)
+            if let abort = isAborted?() {
+                return abort.toToolResult()
+            }
+            return await performStageWindow(pid: pid, wid: wid, session: session, upstream: upstream, isAborted: isAborted)
         }
     }
 
-    private func performStageWindow(pid: Int, wid: UInt32, session: String?, upstream: UpstreamCaller) async -> JSONValue {
+    private struct LocalAbortError: Error {
+        let abort: BridgeExecutionAbort
+    }
 
+    private func performStageWindow(
+        pid: Int,
+        wid: UInt32,
+        session: String?,
+        upstream: UpstreamCaller,
+        isAborted: (@Sendable () -> BridgeExecutionAbort?)?
+    ) async -> JSONValue {
+        var insertedNewRecord = false
+        var attemptedMove = false
         do {
             let display = try await ensureVirtualDisplay(
                 width: 1920,
                 height: 1080,
                 name: "Agent Desktop",
                 session: session,
-                upstream: upstream
+                upstream: upstream,
+                isAborted: isAborted
             )
-            guard let current = try await fetchWindowFrame(pid: pid, windowID: wid, session: session, upstream: upstream) else {
+            let fetchedFrame = try await fetchWindowFrame(pid: pid, windowID: wid, session: session, upstream: upstream)
+            if let abort = isAborted?() {
+                return abort.toToolResult()
+            }
+            guard let current = fetchedFrame else {
                 return JSONRPC.toolResult(
                     text: "Window pid=\(pid), window_id=\(wid) not found in list_windows.",
                     structuredContent: .object(["code": .string("window_not_found")]),
@@ -239,7 +359,6 @@ public actor WorkspaceSessionService {
             }
 
             // 保存に成功したことを確認してからウィンドウを移動する（保存失敗時は退避を中止する）
-            var insertedNewRecord = false
             do {
                 try withLockedFrames { frames in
                     if let existing = frames[wid], existing.pid == pid {
@@ -272,6 +391,17 @@ public actor WorkspaceSessionService {
             if let session, !session.isEmpty {
                 frameArgs["session"] = .string(session)
             }
+            if let abort = isAborted?() {
+                if insertedNewRecord {
+                    _ = try? withLockedFrames { frames in
+                        if frames[wid]?.pid == pid {
+                            frames.removeValue(forKey: wid)
+                        }
+                    }
+                }
+                return abort.toToolResult()
+            }
+            attemptedMove = true
             let moveResp = try await upstream.callTool(name: "set_window_frame", arguments: .object(frameArgs))
             if moveResp["isError"]?.boolValue == true {
                 if insertedNewRecord {
@@ -298,6 +428,32 @@ public actor WorkspaceSessionService {
                     ]),
                 ])
             )
+        } catch let abortErr as LocalAbortError {
+            if insertedNewRecord && !attemptedMove {
+                _ = try? withLockedFrames { frames in
+                    if frames[wid]?.pid == pid {
+                        frames.removeValue(forKey: wid)
+                    }
+                }
+            }
+            return abortErr.abort.toToolResult()
+        } catch let err as UpstreamError {
+            if let abort = err.toAbort(using: isAborted) {
+                // ウィンドウ移動を試行した後の緊急停止では実移動済みの可能性があるため元座標レコードを保持する
+                if insertedNewRecord && !attemptedMove {
+                    _ = try? withLockedFrames { frames in
+                        if frames[wid]?.pid == pid {
+                            frames.removeValue(forKey: wid)
+                        }
+                    }
+                }
+                return abort.toToolResult()
+            }
+            return JSONRPC.toolResult(
+                text: "Failed to stage window \(wid): \(err)",
+                structuredContent: .object(["code": .string("stage_failed")]),
+                isError: true
+            )
         } catch {
             return JSONRPC.toolResult(
                 text: "Failed to stage window \(wid): \(error)",
@@ -307,7 +463,12 @@ public actor WorkspaceSessionService {
         }
     }
 
-    private func handleRestoreWindow(arguments: JSONValue, session: String?, upstream: UpstreamCaller) async -> JSONValue {
+    private func handleRestoreWindow(
+        arguments: JSONValue,
+        session: String?,
+        upstream: UpstreamCaller,
+        isAborted: (@Sendable () -> BridgeExecutionAbort?)?
+    ) async -> JSONValue {
         guard let pid = arguments["pid"]?.intValue, pid > 0,
               let widInt = arguments["window_id"]?.intValue,
               let wid = UInt32(exactly: widInt), wid > 0 else {
@@ -319,11 +480,20 @@ public actor WorkspaceSessionService {
         }
 
         return await withWindowGate(windowID: wid) {
-            await performRestoreWindow(pid: pid, wid: wid, session: session, upstream: upstream)
+            if let abort = isAborted?() {
+                return abort.toToolResult()
+            }
+            return await performRestoreWindow(pid: pid, wid: wid, session: session, upstream: upstream, isAborted: isAborted)
         }
     }
 
-    private func performRestoreWindow(pid: Int, wid: UInt32, session: String?, upstream: UpstreamCaller) async -> JSONValue {
+    private func performRestoreWindow(
+        pid: Int,
+        wid: UInt32,
+        session: String?,
+        upstream: UpstreamCaller,
+        isAborted: (@Sendable () -> BridgeExecutionAbort?)?
+    ) async -> JSONValue {
 
         // ディスクから最新状態を同期読み込み（古い起動世代は自動失効済み）
         let saved = (try? withLockedFrames { $0[wid] }) ?? nil
@@ -378,6 +548,9 @@ public actor WorkspaceSessionService {
                 frameArgs["session"] = .string(session)
             }
 
+            if let abort = isAborted?() {
+                return abort.toToolResult()
+            }
             let moveResp = try await upstream.callTool(name: "set_window_frame", arguments: .object(frameArgs))
             if moveResp["isError"]?.boolValue == true {
                 return moveResp
@@ -395,6 +568,15 @@ public actor WorkspaceSessionService {
                     "restored_frame": original.toJSON(),
                 ])
             )
+        } catch let err as UpstreamError {
+            if let abort = err.toAbort(using: isAborted) {
+                return abort.toToolResult()
+            }
+            return JSONRPC.toolResult(
+                text: "Failed to restore window \(wid): \(err)",
+                structuredContent: .object(["code": .string("restore_failed")]),
+                isError: true
+            )
         } catch {
             return JSONRPC.toolResult(
                 text: "Failed to restore window \(wid): \(error)",
@@ -404,14 +586,35 @@ public actor WorkspaceSessionService {
         }
     }
 
-    private func handleStatus(session: String?, upstream: UpstreamCaller) async -> JSONValue {
+    private func handleStatus(
+        session: String?,
+        upstream: UpstreamCaller,
+        isAborted: (@Sendable () -> BridgeExecutionAbort?)?
+    ) async -> JSONValue {
         var listArgs: [String: JSONValue] = ["action": .string("list")]
         if let session, !session.isEmpty {
             listArgs["session"] = .string(session)
         }
-        let adResp = try? await upstream.callTool(name: "agent_display", arguments: .object(listArgs))
+        var adResp: JSONValue?
+        var cfgResp: JSONValue?
+        do {
+            adResp = try await upstream.callTool(name: "agent_display", arguments: .object(listArgs))
+        } catch let err as UpstreamError {
+            if let abort = err.toAbort(using: isAborted) {
+                return abort.toToolResult()
+            }
+        } catch {}
+        if let abort = isAborted?() {
+            return abort.toToolResult()
+        }
+        do {
+            cfgResp = try await upstream.callTool(name: "get_config", arguments: .object([:]))
+        } catch let err as UpstreamError {
+            if let abort = err.toAbort(using: isAborted) {
+                return abort.toToolResult()
+            }
+        } catch {}
         let displays = adResp?["structuredContent"]?["displays"] ?? .array([])
-        let cfgResp = try? await upstream.callTool(name: "get_config", arguments: .object([:]))
         let cfg = cfgResp?["structuredContent"] ?? .null
 
         let currentFrames = (try? withLockedFrames { $0 }) ?? [:]
@@ -461,7 +664,8 @@ public actor WorkspaceSessionService {
         height: Int,
         name: String,
         session: String?,
-        upstream: UpstreamCaller
+        upstream: UpstreamCaller,
+        isAborted: (@Sendable () -> BridgeExecutionAbort?)? = nil
     ) async throws -> VirtualDisplayInfo {
         var listArgs: [String: JSONValue] = ["action": .string("list")]
         if let session, !session.isEmpty {
@@ -471,6 +675,9 @@ public actor WorkspaceSessionService {
         if let first = listResp["structuredContent"]?["displays"]?.arrayValue?.first,
            let parsed = parseVirtualDisplay(first) {
             return parsed
+        }
+        if let abort = isAborted?() {
+            throw LocalAbortError(abort: abort)
         }
 
         var createArgs: [String: JSONValue] = [
