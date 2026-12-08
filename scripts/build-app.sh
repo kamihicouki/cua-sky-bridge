@@ -66,14 +66,88 @@ cat > "${INSTALL_APP}/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
+# 同一種別の証明書が複数ある場合は、有効期限（notAfter）が最も遅い最新の SHA-1 を選ぶ
+select_latest_identity() {
+  local shas="$1"
+  local first_sha
+  first_sha="$(printf '%s\n' "${shas}" | head -n 1)"
+  if [[ -z "${first_sha}" ]]; then
+    return 0
+  fi
+  if [[ "$(printf '%s\n' "${shas}" | wc -l | tr -d ' ')" -le 1 ]] || ! command -v python3 >/dev/null 2>&1; then
+    printf '%s\n' "${first_sha}"
+    return 0
+  fi
+
+  local best_sha
+  best_sha="$(
+    security find-certificate -a -Z -p 2>/dev/null | python3 -c '
+import datetime, re, subprocess, sys
+
+targets = [line.strip().upper() for line in sys.argv[1:] if line.strip()]
+target_set = set(targets)
+raw = sys.stdin.read()
+certs = {}
+current_sha = None
+pem_lines = []
+in_pem = False
+
+for line in raw.splitlines():
+    if line.startswith("SHA-1 hash:"):
+        current_sha = line.split(":", 1)[1].strip().upper()
+        pem_lines = []
+        in_pem = False
+    elif current_sha in target_set and "-----BEGIN CERTIFICATE-----" in line:
+        in_pem = True
+        pem_lines = [line]
+    elif in_pem:
+        pem_lines.append(line)
+        if "-----END CERTIFICATE-----" in line:
+            certs[current_sha] = "\n".join(pem_lines) + "\n"
+            in_pem = False
+
+best_sha = targets[0]
+best_ts = None
+for sha in targets:
+    pem = certs.get(sha)
+    if not pem:
+        continue
+    proc = subprocess.run(
+        ["openssl", "x509", "-noout", "-enddate"],
+        input=pem,
+        text=True,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        continue
+    m = re.search(r"notAfter=(.+)", proc.stdout)
+    if not m:
+        continue
+    normalized = " ".join(m.group(1).strip().split())
+    try:
+        dt = datetime.datetime.strptime(normalized, "%b %d %H:%M:%S %Y %Z")
+    except ValueError:
+        continue
+    ts = dt.timestamp()
+    if best_ts is None or ts > best_ts:
+        best_ts = ts
+        best_sha = sha
+
+print(best_sha)
+' ${shas} 2>/dev/null || true
+  )"
+  printf '%s\n' "${best_sha:-${first_sha}}"
+}
+
 # 有効な Developer ID / Apple Development 証明書があれば自動選択し、TCC 権限の継続性を保つ
 SIGN_IDENTITY="${SIGN_IDENTITY:-}"
 if [[ -z "${SIGN_IDENTITY}" ]]; then
   SIGN_IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-  SIGN_IDENTITY="$(printf '%s\n' "${SIGN_IDENTITIES}" | awk '/Developer ID Application:/ { print $2; exit }')"
-  if [[ -z "${SIGN_IDENTITY}" ]]; then
-    SIGN_IDENTITY="$(printf '%s\n' "${SIGN_IDENTITIES}" | awk '/Apple Development:/ { print $2; exit }')"
+  CANDIDATE_SHAS="$(printf '%s\n' "${SIGN_IDENTITIES}" | awk '/Developer ID Application:/ { print $2 }')"
+  if [[ -z "${CANDIDATE_SHAS}" ]]; then
+    CANDIDATE_SHAS="$(printf '%s\n' "${SIGN_IDENTITIES}" | awk '/Apple Development:/ { print $2 }')"
   fi
+  SIGN_IDENTITY="$(select_latest_identity "${CANDIDATE_SHAS}")"
 fi
 
 if [[ -n "${SIGN_IDENTITY}" ]]; then
