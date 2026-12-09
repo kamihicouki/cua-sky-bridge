@@ -6,7 +6,7 @@ import Testing
 import UniformTypeIdentifiers
 @testable import CuaSkyBridgeCore
 
-@Suite("MCP多重化・認証HTTPブリッジ結合テスト")
+@Suite("MCP多重化・認証HTTPブリッジ結合テスト", .serialized)
 struct MultiplexerAndHTTPTests {
     /// テスト用の一時ディレクトリにモック上流 MCP Python スクリプトを作成する
     private static func makeMockUpstreamScript() throws -> URL {
@@ -652,5 +652,592 @@ struct MultiplexerAndHTTPTests {
         #expect(await BridgeDiagnostics.probeHTTPHealth(host: "0.0.0.0", port: port) == true)
 
         await server.stop()
+    }
+
+    @Test("エンドポイント単位のHTTPブリッジ状態ファイルからTCC権限を引き継ぎ複数サーバー並行稼働時も上書きしない")
+    func diagnosticsReadsLiveRuntimeStatusPerEndpointAndIgnoresStaleRecords() async throws {
+        let scriptURL = try Self.makeMockUpstreamScript()
+        let dir = scriptURL.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let statusDir = dir.appendingPathComponent("runtime-status", isDirectory: true)
+        let token = "test_token_value_1234567890_ABCDEFGHIJ"
+        let serverA = HTTPBridgeServer(
+            host: "127.0.0.1",
+            port: 0,
+            bearerToken: token,
+            cuaBin: "/usr/bin/python3",
+            cuaArgs: [scriptURL.path],
+            runtimeStatusDirectoryURL: statusDir
+        )
+        let serverB = HTTPBridgeServer(
+            host: "127.0.0.1",
+            port: 0,
+            bearerToken: token,
+            cuaBin: "/usr/bin/python3",
+            cuaArgs: [scriptURL.path],
+            runtimeStatusDirectoryURL: statusDir
+        )
+        try serverA.start()
+        try serverB.start()
+        let portA = serverA.boundPort
+        let portB = serverB.boundPort
+        #expect(portA != portB)
+
+        let fileA = BridgeDiagnostics.runtimeStatusFileURL(host: "127.0.0.1", port: portA, in: statusDir)
+        let fileB = BridgeDiagnostics.runtimeStatusFileURL(host: "127.0.0.1", port: portB, in: statusDir)
+        #expect(fileA != fileB)
+        #expect(FileManager.default.fileExists(atPath: fileA.path))
+        #expect(FileManager.default.fileExists(atPath: fileB.path))
+        let permsA = (try FileManager.default.attributesOfItem(atPath: fileA.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        let permsB = (try FileManager.default.attributesOfItem(atPath: fileB.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        #expect(permsA == 0o600)
+        #expect(permsB == 0o600)
+
+        let idA = BridgeDiagnostics.readLiveRuntimeStatus(host: "127.0.0.1", port: portA, in: statusDir)?.instanceID
+        let idB = BridgeDiagnostics.readLiveRuntimeStatus(host: "127.0.0.1", port: portB, in: statusDir)?.instanceID
+        #expect(idA != nil && idB != nil && idA != idB)
+
+        // 別ポート間で異なる権限状態を書き込んでも互いに上書きされず正確に取得できること
+        BridgeDiagnostics.writeRuntimeStatus(
+            host: "127.0.0.1",
+            port: portA,
+            accessibility: true,
+            screenRecording: true,
+            instanceID: idA,
+            in: statusDir
+        )
+        BridgeDiagnostics.writeRuntimeStatus(
+            host: "127.0.0.1",
+            port: portB,
+            accessibility: true,
+            screenRecording: false,
+            instanceID: idB,
+            in: statusDir
+        )
+
+        let snapA = await BridgeDiagnostics.collect(
+            cuaBin: "/usr/bin/python3",
+            httpHost: "127.0.0.1",
+            httpPort: portA,
+            cachedCuaVersion: "mock 0.73.7",
+            runtimeStatusDirectoryURL: statusDir
+        )
+        let snapB = await BridgeDiagnostics.collect(
+            cuaBin: "/usr/bin/python3",
+            httpHost: "127.0.0.1",
+            httpPort: portB,
+            cachedCuaVersion: "mock 0.73.7",
+            runtimeStatusDirectoryURL: statusDir
+        )
+        #expect(snapA.bridgePermissionsSource == "http_bridge_process")
+        #expect(snapA.bridgeAXTrusted == true)
+        #expect(snapA.bridgeScreenRecording == true)
+        #expect(snapA.toJSON()["bridge_permissions"]?["source"]?.stringValue == "http_bridge_process")
+
+        #expect(snapB.bridgePermissionsSource == "http_bridge_process")
+        #expect(snapB.bridgeAXTrusted == true)
+        #expect(snapB.bridgeScreenRecording == false)
+
+        // serverA を停止すると fileA のみ削除され、serverB の fileB には影響しないこと
+        await serverA.stop()
+        #expect(!FileManager.default.fileExists(atPath: fileA.path))
+        #expect(FileManager.default.fileExists(atPath: fileB.path))
+
+        let snapBAfterStopA = await BridgeDiagnostics.collect(
+            cuaBin: "/usr/bin/python3",
+            httpHost: "127.0.0.1",
+            httpPort: portB,
+            cachedCuaVersion: "mock 0.73.7",
+            runtimeStatusDirectoryURL: statusDir
+        )
+        #expect(snapBAfterStopA.bridgePermissionsSource == "http_bridge_process")
+        #expect(snapBAfterStopA.bridgeScreenRecording == false)
+
+        // serverB を停止する前に、まずサーバー自身が生成した fileB が serverB.stop() で消える検証を別途行う一方、
+        // stale レコード検証には別ポートを使い instanceID 所有権を損なわない
+        let staleTestPort: UInt16 = portB
+        BridgeDiagnostics.writeRuntimeStatus(
+            host: "127.0.0.1",
+            port: staleTestPort,
+            accessibility: true,
+            screenRecording: true,
+            bootTimeSec: 1,
+            in: statusDir
+        )
+        let staleBootSnap = await BridgeDiagnostics.collect(
+            cuaBin: "/usr/bin/python3",
+            httpHost: "127.0.0.1",
+            httpPort: staleTestPort,
+            cachedCuaVersion: "mock 0.73.7",
+            runtimeStatusDirectoryURL: statusDir
+        )
+        #expect(staleBootSnap.bridgePermissionsSource == "current_process")
+
+        BridgeDiagnostics.writeRuntimeStatus(
+            host: "127.0.0.1",
+            port: staleTestPort,
+            accessibility: true,
+            screenRecording: true,
+            pid: 999_999,
+            in: statusDir
+        )
+        let stalePIDSnap = await BridgeDiagnostics.collect(
+            cuaBin: "/usr/bin/python3",
+            httpHost: "127.0.0.1",
+            httpPort: staleTestPort,
+            cachedCuaVersion: "mock 0.73.7",
+            runtimeStatusDirectoryURL: statusDir
+        )
+        #expect(stalePIDSnap.bridgePermissionsSource == "current_process")
+
+        BridgeDiagnostics.writeRuntimeStatus(
+            host: "127.0.0.1",
+            port: portB,
+            accessibility: true,
+            screenRecording: true,
+            instanceID: idB,
+            in: statusDir
+        )
+        await serverB.stop()
+        #expect(!FileManager.default.fileExists(atPath: fileB.path))
+    }
+
+    @Test("同一ポート再起動後の重複 stop で後継サーバーの状態ファイルを消さず、reaper 稼働中停止でもファイルが復活しない")
+    func repeatedStopAndReaperShutdownDoNotCorruptRuntimeStatus() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cua-sky-status-race-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let statusDir = dir.appendingPathComponent("runtime-status", isDirectory: true)
+        let slowMockPath = dir.appendingPathComponent("slow_mock.py").path
+        let slowMock = """
+        #!/usr/bin/env python3
+        import json, signal, sys
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            method = msg.get("method", "")
+            mid = msg.get("id")
+            if method == "initialize" and mid is not None:
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}}}) + "\\n")
+                sys.stdout.flush()
+            elif method == "tools/call" and mid is not None:
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "ok"}]}}) + "\\n")
+                sys.stdout.flush()
+        """
+        try slowMock.write(toFile: slowMockPath, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: slowMockPath)
+
+        let token = "test_token_value_1234567890_ABCDEFGHIJ"
+        // 1) 同ポート再起動後に停止済み A へ再度 stop() しても B の状態ファイルを消さない
+        let serverA = HTTPBridgeServer(
+            host: "127.0.0.1",
+            port: 0,
+            bearerToken: token,
+            cuaBin: "/usr/bin/python3",
+            cuaArgs: [slowMockPath],
+            runtimeStatusDirectoryURL: statusDir
+        )
+        try serverA.start()
+        let sharedPort = serverA.boundPort
+        let sharedFile = BridgeDiagnostics.runtimeStatusFileURL(host: "127.0.0.1", port: sharedPort, in: statusDir)
+        #expect(FileManager.default.fileExists(atPath: sharedFile.path))
+
+        await serverA.stop()
+        #expect(!FileManager.default.fileExists(atPath: sharedFile.path))
+
+        let serverB = HTTPBridgeServer(
+            host: "127.0.0.1",
+            port: sharedPort,
+            bearerToken: token,
+            cuaBin: "/usr/bin/python3",
+            cuaArgs: [slowMockPath],
+            runtimeStatusDirectoryURL: statusDir
+        )
+        try serverB.start()
+        #expect(FileManager.default.fileExists(atPath: sharedFile.path))
+
+        // 停止済み A への重複 stop()
+        await serverA.stop()
+        #expect(FileManager.default.fileExists(atPath: sharedFile.path))
+        let snapB = await BridgeDiagnostics.collect(
+            cuaBin: "/usr/bin/python3",
+            httpHost: "127.0.0.1",
+            httpPort: sharedPort,
+            cachedCuaVersion: "mock 0.73.7",
+            runtimeStatusDirectoryURL: statusDir
+        )
+        #expect(snapB.bridgePermissionsSource == "http_bridge_process")
+        await serverB.stop()
+        #expect(!FileManager.default.fileExists(atPath: sharedFile.path))
+
+        // 2) reaper の pruneExpired() が SIGTERM 無視セッションを停止中のところに stop() が競合しても状態ファイルが復活しない
+        let serverC = HTTPBridgeServer(
+            host: "127.0.0.1",
+            port: 0,
+            bearerToken: token,
+            cuaBin: "/usr/bin/python3",
+            cuaArgs: [slowMockPath],
+            idleTTL: 0.05,
+            pruneInterval: 0.02,
+            runtimeStatusDirectoryURL: statusDir
+        )
+        try serverC.start()
+        let portC = serverC.boundPort
+        let fileC = BridgeDiagnostics.runtimeStatusFileURL(host: "127.0.0.1", port: portC, in: statusDir)
+
+        var initReq = URLRequest(url: URL(string: "http://127.0.0.1:\(portC)/mcp")!)
+        initReq.httpMethod = "POST"
+        initReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        initReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        initReq.httpBody = Data(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.utf8)
+        let (_, initResp) = try await URLSession.shared.data(for: initReq)
+        let sid = (initResp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Mcp-Session-Id") ?? ""
+        #expect(!sid.isEmpty)
+
+        // アイドル期限 (0.05s) を過ぎて reaper が SIGTERM 無視の子プロセス終了確認 (0.3s+0.5s) に入った直後に stop() する
+        try await Task.sleep(for: .milliseconds(120))
+        await serverC.stop()
+        #expect(!FileManager.default.fileExists(atPath: fileC.path))
+
+        try await Task.sleep(for: .milliseconds(900))
+        #expect(!FileManager.default.fileExists(atPath: fileC.path))
+    }
+
+    @Test("プロセス間 flock により旧プロセスの所有権確認中の削除が別プロセス置換後の新状態ファイルを誤削除しない")
+    func crossProcessFlockProtectsRuntimeStatusReplacementFromStaleDelete() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cua-sky-status-flock-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let statusDir = dir.appendingPathComponent("runtime-status", isDirectory: true)
+        let testPort: UInt16 = 48766
+        let fileURL = BridgeDiagnostics.runtimeStatusFileURL(host: "127.0.0.1", port: testPort, in: statusDir)
+        let lockURL = URL(fileURLWithPath: fileURL.path + ".lock")
+        let lockHeldMarker = dir.appendingPathComponent("lock_held.flag").path
+        let replacerPath = dir.appendingPathComponent("replace_status.py").path
+
+        BridgeDiagnostics.writeRuntimeStatus(
+            host: "127.0.0.1",
+            port: testPort,
+            accessibility: true,
+            screenRecording: true,
+            instanceID: "old-instance",
+            in: statusDir
+        )
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+
+        let newPayload: [String: Any] = [
+            "pid": Int(getpid()),
+            "bootTimeSec": BridgeDiagnostics.systemBootTimeSeconds(),
+            "processStartTimeMicros": BridgeDiagnostics.processStartTimeMicros(forPID: getpid()) ?? 0,
+            "host": "127.0.0.1",
+            "port": Int(testPort),
+            "bridgeVersion": BridgeMultiplexer.bridgeVersion,
+            "accessibility": true,
+            "screenRecording": true,
+            "instanceID": "new-proc-instance",
+            "ttlSeconds": 180.0,
+            "updatedAt": ISO8601DateFormatter().string(from: Date()),
+        ]
+        let newPayloadJSON = String(data: try JSONSerialization.data(withJSONObject: newPayload), encoding: .utf8)!
+        let payloadPath = dir.appendingPathComponent("new_payload.json").path
+        try newPayloadJSON.write(toFile: payloadPath, atomically: true, encoding: .utf8)
+
+        let replacerScript = """
+        #!/usr/bin/env python3
+        import fcntl, os, shutil, time
+        fd = os.open("\(lockURL.path)", os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with open("\(lockHeldMarker)", "w") as f:
+            f.write("locked")
+        time.sleep(0.25)
+        tmp_path = "\(fileURL.path).pytmp"
+        shutil.copyfile("\(payloadPath)", tmp_path)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, "\(fileURL.path)")
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+        """
+        try replacerScript.write(toFile: replacerPath, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: replacerPath)
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        proc.arguments = [replacerPath]
+        try proc.run()
+
+        for _ in 0..<200 where !FileManager.default.fileExists(atPath: lockHeldMarker) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(FileManager.default.fileExists(atPath: lockHeldMarker))
+
+        let removeTask = Task.detached {
+            BridgeDiagnostics.removeRuntimeStatusIfOwned(
+                host: "127.0.0.1",
+                port: testPort,
+                instanceID: "old-instance",
+                in: statusDir
+            )
+        }
+        await removeTask.value
+        proc.waitUntilExit()
+
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+        let live = BridgeDiagnostics.readLiveRuntimeStatus(host: "127.0.0.1", port: testPort, in: statusDir)
+        #expect(live?.instanceID == "new-proc-instance")
+    }
+
+    @Test("stop は旧 reaper の完了と状態ファイル削除が終わるまで待受ポートを解放せず後継サーバーの状態を壊さない")
+    func stopWaitsForReaperAndStatusCleanupBeforeReleasingListenSocket() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cua-sky-stop-order-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let statusDir = dir.appendingPathComponent("runtime-status", isDirectory: true)
+        let lockHeldMarker = dir.appendingPathComponent("lock_held.flag").path
+        let holderPath = dir.appendingPathComponent("hold_status_lock.py").path
+        let token = "test_token_value_1234567890_ABCDEFGHIJ"
+
+        let serverA = HTTPBridgeServer(
+            host: "127.0.0.1",
+            port: 0,
+            bearerToken: token,
+            cuaBin: "/usr/bin/false",
+            pruneInterval: 0.02,
+            runtimeStatusDirectoryURL: statusDir
+        )
+        try serverA.start()
+        let sharedPort = serverA.boundPort
+        let statusFile = BridgeDiagnostics.runtimeStatusFileURL(host: "127.0.0.1", port: sharedPort, in: statusDir)
+        let lockFile = URL(fileURLWithPath: statusFile.path + ".lock")
+        #expect(FileManager.default.fileExists(atPath: statusFile.path))
+
+        let holderScript = """
+        #!/usr/bin/env python3
+        import fcntl, os, time
+        fd = os.open("\(lockFile.path)", os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with open("\(lockHeldMarker)", "w") as f:
+            f.write("locked")
+        time.sleep(0.35)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+        """
+        try holderScript.write(toFile: holderPath, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: holderPath)
+
+        let holderProc = Process()
+        holderProc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        holderProc.arguments = [holderPath]
+        try holderProc.run()
+
+        for _ in 0..<200 where !FileManager.default.fileExists(atPath: lockHeldMarker) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(FileManager.default.fileExists(atPath: lockHeldMarker))
+
+        // reaper (20ms 周期) がロック待ちへ入った状態で stop() を開始する
+        try await Task.sleep(for: .milliseconds(60))
+        let stopTask = Task {
+            await serverA.stop()
+        }
+        try await Task.sleep(for: .milliseconds(50))
+
+        // 旧 reaper 完了＋削除前なので同ポートはまだ解放されていないはず
+        let premature = HTTPBridgeServer(
+            host: "127.0.0.1",
+            port: sharedPort,
+            bearerToken: token,
+            cuaBin: "/usr/bin/false",
+            runtimeStatusDirectoryURL: statusDir
+        )
+        var prematureFailed = false
+        do {
+            try premature.start()
+            await premature.stop()
+        } catch {
+            prematureFailed = true
+        }
+        #expect(prematureFailed, "reaper 完了・削除完了前に待受ポートが解放されてはならない")
+
+        await stopTask.value
+        holderProc.waitUntilExit()
+        #expect(!FileManager.default.fileExists(atPath: statusFile.path))
+
+        // 旧サーバー完全停止後は後継サーバーが安全に同ポートで起動でき、状態ファイルも保持されること
+        let serverB = HTTPBridgeServer(
+            host: "127.0.0.1",
+            port: sharedPort,
+            bearerToken: token,
+            cuaBin: "/usr/bin/false",
+            runtimeStatusDirectoryURL: statusDir
+        )
+        try serverB.start()
+        #expect(FileManager.default.fileExists(atPath: statusFile.path))
+        let snapB = await BridgeDiagnostics.collect(
+            cuaBin: "/usr/bin/python3",
+            httpHost: "127.0.0.1",
+            httpPort: sharedPort,
+            cachedCuaVersion: "mock 0.73.7",
+            runtimeStatusDirectoryURL: statusDir
+        )
+        #expect(snapB.bridgePermissionsSource == "http_bridge_process")
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(FileManager.default.fileExists(atPath: statusFile.path))
+
+        await serverB.stop()
+        #expect(!FileManager.default.fileExists(atPath: statusFile.path))
+    }
+
+    @Test("同一ポートで 127.0.0.1 と 0.0.0.0 を並行待受しても状態ファイルが衝突せずワイルドカードフォールバックも動作する")
+    func loopbackAndWildcardListenersOnSamePortDoNotCollide() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cua-sky-wildcard-bind-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let statusDir = dir.appendingPathComponent("runtime-status", isDirectory: true)
+        let token = "test_token_value_1234567890_ABCDEFGHIJ"
+
+        let serverLoopback = HTTPBridgeServer(
+            host: "127.0.0.1",
+            port: 0,
+            bearerToken: token,
+            cuaBin: "/usr/bin/false",
+            runtimeStatusDirectoryURL: statusDir
+        )
+        try serverLoopback.start()
+        let port = serverLoopback.boundPort
+
+        let serverWildcard = HTTPBridgeServer(
+            host: "0.0.0.0",
+            port: port,
+            bearerToken: token,
+            cuaBin: "/usr/bin/false",
+            runtimeStatusDirectoryURL: statusDir
+        )
+        try serverWildcard.start()
+
+        let fileLoopback = BridgeDiagnostics.runtimeStatusFileURL(host: "127.0.0.1", port: port, in: statusDir)
+        let fileWildcard = BridgeDiagnostics.runtimeStatusFileURL(host: "0.0.0.0", port: port, in: statusDir)
+        #expect(fileLoopback != fileWildcard)
+        #expect(FileManager.default.fileExists(atPath: fileLoopback.path))
+        #expect(FileManager.default.fileExists(atPath: fileWildcard.path))
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let recLoopback = try decoder.decode(BridgeRuntimeStatusRecord.self, from: Data(contentsOf: fileLoopback))
+        let recWildcard = try decoder.decode(BridgeRuntimeStatusRecord.self, from: Data(contentsOf: fileWildcard))
+        #expect(recLoopback.host == "127.0.0.1")
+        #expect(recWildcard.host == "0.0.0.0")
+        #expect(recLoopback.instanceID != nil && recWildcard.instanceID != nil && recLoopback.instanceID != recWildcard.instanceID)
+
+        // serverWildcard 停止後も serverLoopback の状態ファイルは保持され collect で参照できること
+        await serverWildcard.stop()
+        #expect(!FileManager.default.fileExists(atPath: fileWildcard.path))
+        #expect(FileManager.default.fileExists(atPath: fileLoopback.path))
+
+        let snapLoopback = await BridgeDiagnostics.collect(
+            cuaBin: "/usr/bin/python3",
+            httpHost: "127.0.0.1",
+            httpPort: port,
+            cachedCuaVersion: "mock 0.73.7",
+            runtimeStatusDirectoryURL: statusDir
+        )
+        #expect(snapLoopback.bridgePermissionsSource == "http_bridge_process")
+
+        await serverLoopback.stop()
+        #expect(!FileManager.default.fileExists(atPath: fileLoopback.path))
+
+        // ワイルドカード待受のみ稼働している状態では 127.0.0.1 指定の collect もワイルドカード側を参照できること
+        let serverWildcardOnly = HTTPBridgeServer(
+            host: "0.0.0.0",
+            port: port,
+            bearerToken: token,
+            cuaBin: "/usr/bin/false",
+            runtimeStatusDirectoryURL: statusDir
+        )
+        try serverWildcardOnly.start()
+        defer { Task { await serverWildcardOnly.stop() } }
+
+        let snapFallback = await BridgeDiagnostics.collect(
+            cuaBin: "/usr/bin/python3",
+            httpHost: "127.0.0.1",
+            httpPort: port,
+            cachedCuaVersion: "mock 0.73.7",
+            runtimeStatusDirectoryURL: statusDir
+        )
+        #expect(snapFallback.bridgePermissionsSource == "http_bridge_process")
+
+        await serverWildcardOnly.stop()
+        #expect(!FileManager.default.fileExists(atPath: fileWildcard.path))
+    }
+
+    @Test("PID 再利用とハートビート TTL 超過のランタイム状態レコードは拒否される")
+    func runtimeStatusRejectsPIDReuseAndExpiredHeartbeat() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cua-sky-runtime-pid-ttl-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let serverWildcard = HTTPBridgeServer(
+            host: "0.0.0.0",
+            port: 0,
+            bearerToken: "test-token",
+            cuaBin: "/bin/cat",
+            cuaArgs: [],
+            runtimeStatusDirectoryURL: tempDir
+        )
+        try serverWildcard.start()
+        defer {
+            Task { await serverWildcard.stop() }
+        }
+        let port = serverWildcard.boundPort
+
+        // (1) 稼働中 PID (getpid()) だが開始時刻が異なる（PID 再利用）偽装レコードを 127.0.0.1 に置く
+        let currentStart = try #require(BridgeDiagnostics.processStartTimeMicros(forPID: getpid()))
+        BridgeDiagnostics.writeRuntimeStatus(
+            host: "127.0.0.1",
+            port: port,
+            accessibility: false,
+            screenRecording: false,
+            pid: getpid(),
+            processStartTimeMicros: currentStart - 1_000_000,
+            instanceID: "stale-reused-pid",
+            ttlSeconds: 180.0,
+            in: tempDir
+        )
+
+        // 127.0.0.1 の偽装レコードは拒否され、同一ポート上の有効な 0.0.0.0 レコードへフォールバックする
+        let liveFallback = try #require(
+            BridgeDiagnostics.readLiveRuntimeStatus(host: "127.0.0.1", port: port, in: tempDir)
+        )
+        #expect(liveFallback.host == "0.0.0.0")
+        #expect(liveFallback.instanceID != "stale-reused-pid")
+
+        await serverWildcard.stop()
+
+        // (2) PID と開始時刻は一致するが updatedAt が ttlSeconds を超過したレコードは失効扱いとなる
+        BridgeDiagnostics.writeRuntimeStatus(
+            host: "127.0.0.1",
+            port: port,
+            accessibility: true,
+            screenRecording: true,
+            pid: getpid(),
+            processStartTimeMicros: currentStart,
+            instanceID: "expired-heartbeat",
+            ttlSeconds: 10.0,
+            updatedAt: Date(timeIntervalSinceNow: -300),
+            in: tempDir
+        )
+        #expect(BridgeDiagnostics.readLiveRuntimeStatus(host: "127.0.0.1", port: port, in: tempDir) == nil)
     }
 }

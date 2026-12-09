@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import CuaSkyBridgeCore
 
-@Suite("AccessControl & AuditLog 結合テスト")
+@Suite("AccessControl & AuditLog 結合テスト", .serialized)
 struct AccessControlTests {
     private func makeTempDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
@@ -1339,13 +1339,19 @@ struct AccessControlTests {
         ensureReq.setValue(sid, forHTTPHeaderField: "Mcp-Session-Id")
         ensureReq.httpBody = Data(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cua_sky_workspace","arguments":{"action":"ensure","optimize_cursor":true}}}"#.utf8)
 
-        let started = Date()
         let callTask = Task { try await session.data(for: ensureReq) }
-        try await Task.sleep(nanoseconds: 250_000_000)
+        for _ in 0..<200 {
+            let currentLog = (try? String(contentsOf: callLogURL, encoding: .utf8)) ?? ""
+            if currentLog.contains("set_config") {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let pauseStarted = Date()
         _ = try access.setGlobalExecutionMode(.paused)
 
         let (data, resp) = try await callTask.value
-        let elapsed = Date().timeIntervalSince(started)
+        let elapsed = Date().timeIntervalSince(pauseStarted)
         let json = try JSONValue.parse(data: data)
 
         #expect((resp as! HTTPURLResponse).statusCode == 200)
@@ -1780,18 +1786,17 @@ struct AccessControlTests {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        // 標準入力を読まずに 4秒眠るモック（1MB 書き込みをパイプ満杯で詰まらせる）
+        // 標準入力を読まずに 15秒眠るモック（1MB 書き込みをパイプ満杯で詰まらせる）
         let scriptURL = dir.appendingPathComponent("stalled_reader.py")
         let script = """
         import time
-        time.sleep(4)
+        time.sleep(15)
         """
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
 
         let upstream = UpstreamProcessSession(executablePath: "/usr/bin/python3", arguments: [scriptURL.path])
         let bigText = String(repeating: "A", count: 1_000_000)
 
-        let started = Date()
         let task1 = Task {
             try await upstream.forwardRequest(.object([
                 "jsonrpc": .string("2.0"),
@@ -1810,13 +1815,14 @@ struct AccessControlTests {
         }
 
         try await Task.sleep(nanoseconds: 150_000_000)
-        // Actor が書き込み待ちに塞がれず 4秒待たずに即時解除されること
+        // Actor が書き込み待ちに塞がれず 15秒待たずに即時解除されること
+        let pauseStarted = Date()
         upstream.abortImmediatelyForPause()
 
         do { _ = try await task1.value } catch {}
         do { _ = try await task2.value } catch {}
-        let elapsed = Date().timeIntervalSince(started)
-        #expect(elapsed < 1.5)
+        let elapsed = Date().timeIntervalSince(pauseStarted)
+        #expect(elapsed < 3.0)
 
         await upstream.close()
     }

@@ -285,10 +285,13 @@ public final class HTTPBridgeServer: @unchecked Sendable {
     private let auditLog: AuditLogStore
     private let pruneInterval: TimeInterval
     private let maxBodyBytes: Int
+    private let runtimeStatusDirectoryURL: URL?
+    private let instanceID = UUID().uuidString
 
     private var listenFD: Int32 = -1
     private var acceptQueue: DispatchQueue?
     private var pruneTask: Task<Void, Never>?
+    private var stopTask: Task<Void, Never>?
     private let connectionQueue = DispatchQueue(
         label: "io.github.kamihicouki.cua-sky-bridge.conn",
         qos: .userInitiated,
@@ -312,7 +315,8 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         maxSessions: Int = 12,
         idleTTL: TimeInterval = 300,
         pruneInterval: TimeInterval = 60,
-        maxBodyBytes: Int = 16 * 1024 * 1024
+        maxBodyBytes: Int = 16 * 1024 * 1024,
+        runtimeStatusDirectoryURL: URL? = nil
     ) {
         self.host = host
         self.requestedPort = port
@@ -333,6 +337,7 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         )
         self.pruneInterval = pruneInterval
         self.maxBodyBytes = maxBodyBytes
+        self.runtimeStatusDirectoryURL = runtimeStatusDirectoryURL
     }
 
     /// サーバーを起動してリッスンを開始する（ノンブロッキング）
@@ -383,6 +388,21 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         self.boundPort = UInt16(bigEndian: boundAddr.sin_port)
         self.listenFD = fd
 
+        let statusHost = self.host
+        let statusPort = self.boundPort
+        let statusDir = self.runtimeStatusDirectoryURL
+        let ownerInstanceID = self.instanceID
+        let statusTTL = max(180.0, self.pruneInterval * 3.0)
+        if let statusDir {
+            BridgeDiagnostics.writeRuntimeStatus(
+                host: statusHost,
+                port: statusPort,
+                instanceID: ownerInstanceID,
+                ttlSeconds: statusTTL,
+                in: statusDir
+            )
+        }
+
         let queue = DispatchQueue(label: "io.github.kamihicouki.cua-sky-bridge.accept", qos: .userInitiated)
         self.acceptQueue = queue
         queue.async { [weak self] in
@@ -391,11 +411,22 @@ public final class HTTPBridgeServer: @unchecked Sendable {
 
         let storeRef = store
         let intervalNs = UInt64(max(0.02, pruneInterval) * 1_000_000_000)
-        let reaper = Task.detached(priority: .utility) {
-            while !Task.isCancelled {
+        let reaper = Task.detached(priority: .utility) { [weak self] in
+            while !Task.isCancelled && self?.shouldStop() == false {
                 try? await Task.sleep(nanoseconds: intervalNs)
-                if Task.isCancelled { break }
+                if Task.isCancelled || self?.shouldStop() != false { break }
                 await storeRef.pruneExpired()
+                if Task.isCancelled || self?.shouldStop() != false { break }
+                if let statusDir {
+                    BridgeDiagnostics.writeRuntimeStatus(
+                        host: statusHost,
+                        port: statusPort,
+                        instanceID: ownerInstanceID,
+                        ttlSeconds: statusTTL,
+                        in: statusDir,
+                        shouldWrite: { [weak self] in self?.shouldStop() == false }
+                    )
+                }
             }
         }
         stateLock.withLock {
@@ -403,26 +434,49 @@ public final class HTTPBridgeServer: @unchecked Sendable {
         }
     }
 
-    private func markStoppedAndTakeResources() -> (fd: Int32?, reaper: Task<Void, Never>?) {
+    private func ensureStopTask() -> Task<Void, Never> {
         stateLock.withLock {
-            if isStopped { return (nil, nil) }
+            if let existing = stopTask {
+                return existing
+            }
             isStopped = true
             let fd = listenFD
             listenFD = -1
-            let task = pruneTask
+            let reaper = pruneTask
             pruneTask = nil
-            return (fd, task)
+            let stoppedPort = boundPort
+            let statusHost = host
+            let statusDir = runtimeStatusDirectoryURL
+            let ownerInstanceID = instanceID
+            let storeRef = store
+
+            let task = Task {
+                // reaper 終了・セッションクローズ・状態ファイル削除を完了してから待受ソケットを解放し、
+                // 同ポート後継サーバーへの旧プロセスからの上書き／誤削除を構造的に防ぐ。
+                reaper?.cancel()
+                _ = await reaper?.value
+                await storeRef.closeAll()
+                if stoppedPort > 0, let statusDir {
+                    BridgeDiagnostics.removeRuntimeStatusIfOwned(
+                        host: statusHost,
+                        port: stoppedPort,
+                        instanceID: ownerInstanceID,
+                        in: statusDir
+                    )
+                }
+                if fd >= 0 {
+                    Darwin.shutdown(fd, SHUT_RDWR)
+                    Darwin.close(fd)
+                }
+            }
+            stopTask = task
+            return task
         }
     }
 
     public func stop() async {
-        let resources = markStoppedAndTakeResources()
-        resources.reaper?.cancel()
-        if let fd = resources.fd, fd >= 0 {
-            Darwin.shutdown(fd, SHUT_RDWR)
-            Darwin.close(fd)
-        }
-        await store.closeAll()
+        let task = ensureStopTask()
+        await task.value
     }
 
     /// 指定セッションを即座に強制切断して上流プロセスを終了する（`http-<sid>` / `<sid>` 両対応）

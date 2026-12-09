@@ -115,7 +115,8 @@ struct CuaSkyBridgeCLI {
                 host: host,
                 port: port,
                 bearerToken: token,
-                cuaBin: cuaBin
+                cuaBin: cuaBin,
+                runtimeStatusDirectoryURL: BridgeDiagnostics.defaultRuntimeStatusDirectoryURL
             )
             do {
                 try server.start()
@@ -225,8 +226,9 @@ struct CuaSkyBridgeCLI {
         print("  Existing Profile:  \(snap.cuaExistingProfileGranted ? "✅ --grant existing-profile" : "⚠️ not granted")")
         print("  SkyLight Spaces:   \(snap.spaceEnumSupported ? "✅" : "❌") (active_space_id=\(snap.activeSpaceID.map(String.init) ?? "unknown"))")
         print("  AX RemoteToken:    \(snap.remoteTokenSupported ? "✅" : "❌")")
-        print("  Bridge AX TCC:     \(snap.bridgeAXTrusted ? "✅ on" : "⚠️ off (CuaDriver.app fallback active; grant CuaSkyBridge.app for off-Space native AX)")")
-        print("  Bridge Screen TCC: \(snap.bridgeScreenRecording ? "✅ on" : "⚠️ off (primary display falls back to CuaDriver.app; grant CuaSkyBridge.app for sub-display capture)")")
+        let sourceSuffix = snap.bridgePermissionsSource == "http_bridge_process" ? " (via HTTP bridge)" : ""
+        print("  Bridge AX TCC:     \(snap.bridgeAXTrusted ? "✅ on\(sourceSuffix)" : "⚠️ off (CuaDriver.app fallback active; grant CuaSkyBridge.app for off-Space native AX)")")
+        print("  Bridge Screen TCC: \(snap.bridgeScreenRecording ? "✅ on\(sourceSuffix)" : "⚠️ off (primary display falls back to CuaDriver.app; grant CuaSkyBridge.app for sub-display capture)")")
         if let port = snap.httpPort {
             print("  HTTP Bridge:       \(snap.httpHealthy ? "✅ listening" : "⚠️ unreachable") (\(snap.httpHost):\(port))")
         }
